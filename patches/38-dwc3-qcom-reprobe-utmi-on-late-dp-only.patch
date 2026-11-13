@@ -1,0 +1,132 @@
+Subject: [PATCH] usb: dwc3: qcom: re-probe with UTMI when DP takes the USB3 PHY
+
+The ADSP can report a DP sink as USB3 first and DP-only later. A switch a
+few ms later lands inside dwc3_core_probe() ("DWC3 controller soft reset
+failed"); one ~20 s later powers the USB3 PCS and pipe clock off under the
+running controller and the port loses USB2 too, until a manual unbind/bind.
+Retry the failed probe with UTMI, and watch a USB3-mode controller for the
+switch and re-probe it then.
+
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -85,6 +85,9 @@
+ 	struct icc_path		*icc_path_apps;
+ 
+ 	enum usb_role		current_role;
++
++	struct phy		*usb3_phy;	/* set while USB3 waits for a DP-only switch */
++	struct delayed_work	mux_watch;
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -431,7 +434,48 @@
+ 	WARN_ON_ONCE(driver_attach(&dwc3_qcom_driver.driver));
+ }
+ static DECLARE_DELAYED_WORK(dwc3_qcom_retry_work, dwc3_qcom_retry_probe);
++
++struct dwc3_qcom_reprobe {
++	struct work_struct	work;
++	struct device		*dev;
++};
+ 
++static void dwc3_qcom_reprobe_work(struct work_struct *work)
++{
++	struct dwc3_qcom_reprobe *rp = container_of(work, struct dwc3_qcom_reprobe, work);
++
++	WARN_ON_ONCE(device_reprobe(rp->dev));
++	put_device(rp->dev);
++	kfree(rp);
++}
++
++/*
++ * The ADSP can report a DP sink as USB3 first and DP-only up to ~20 s later
++ * (PZ13 NanoKVM: USB3 chosen at ~23 s, DP pin C later). The PHY then powers
++ * the USB3 PCS and its pipe clock off under the running controller, and the
++ * port loses USB2 as well until the controller is re-probed with UTMI as pipe
++ * clock. Do that re-probe ourselves, from a work item outside our own remove().
++ */
++static void dwc3_qcom_mux_watch(struct work_struct *work)
++{
++	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, mux_watch.work);
++	struct dwc3_qcom_reprobe *rp;
++
++	/* ponytail: 1 s poll of the PHY's cached mode; a typec notifier if it ever matters */
++	if (phy_validate(qcom->usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) != -EBUSY) {
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++		return;
++	}
++
++	rp = kzalloc(sizeof(*rp), GFP_KERNEL);
++	if (!rp)
++		return;
++	dev_info(qcom->dev, "USB3 PHY taken by DP, re-probing with UTMI as pipe clock\n");
++	INIT_WORK(&rp->work, dwc3_qcom_reprobe_work);
++	rp->dev = get_device(qcom->dev);
++	queue_work(system_freezable_wq, &rp->work);
++}
++
+ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ {
+ 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+@@ -625,6 +669,7 @@
+ 	struct dwc3_probe_data	probe_data = {};
+ 	struct device		*dev = &pdev->dev;
+ 	struct dwc3_qcom	*qcom;
++	struct phy		*usb3_phy = NULL;
+ 	struct resource		res;
+ 	struct resource		*r;
+ 	int			ret;
+@@ -658,7 +703,7 @@
+ 		 * any reset or clock is touched, so the retries are cheap: every
+ 		 * 100 ms during boot, then every second.
+ 		 */
+-		struct phy *usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
++		usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
+ 
+ 		ret = IS_ERR_OR_NULL(usb3_phy) ? 0 :
+ 		      phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL);
+@@ -766,6 +811,23 @@
+ 
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
++		/*
++		 * phy_validate() said USB3 above, but the ADSP's first definite
++		 * report for a DP sink can be USB3_ONLY, with DP-only following
++		 * a few ms later: when that switch lands inside
++		 * dwc3_core_probe(), the PHY stops the pipe clock and the core
++		 * soft reset times out ("DWC3 controller soft reset failed",
++		 * PZ13 boot d1e9ad08 at 38.58 s). The PHY has latched DP-only
++		 * by now, so defer and retry: the next probe picks UTMI. Not
++		 * left to the deferred-probe machinery, which only retries on
++		 * an unrelated bind.
++		 */
++		if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++		    phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) == -EBUSY) {
++			dev_warn(dev, "USB3 PHY taken by DP during core init, retrying with UTMI\n");
++			schedule_delayed_work(&dwc3_qcom_retry_work, msecs_to_jiffies(100));
++			ret = -EPROBE_DEFER;
++		}
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+ 		goto clk_disable;
+ 	}
+@@ -774,6 +836,12 @@
+ 	if (ret)
+ 		goto remove_core;
+ 
++	INIT_DELAYED_WORK(&qcom->mux_watch, dwc3_qcom_mux_watch);
++	if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++	    of_property_present(usb3_phy->dev.parent->of_node, "mode-switch")) {
++		qcom->usb3_phy = usb3_phy;
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++	}
+ 
+ 	qcom->is_suspended = false;
+ 
+@@ -792,6 +860,7 @@
+ 	struct dwc3 *dwc = platform_get_drvdata(pdev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 
++	cancel_delayed_work_sync(&qcom->mux_watch);
+ 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 

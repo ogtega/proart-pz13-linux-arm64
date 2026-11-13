@@ -1,0 +1,21 @@
+Subject: [PATCH] ASoC: qcom: q6apm: avoid a readiness query before callback registration
+
+The APR bus installs the service GPR callback only after apm_probe returns.
+The synchronous GET_SPF_STATE in probe therefore times out even if firmware
+answers. When probe runs from the audio_PD UP callback, this also delays the
+servreg acknowledgment. Remove the redundant query: PRM still calls
+q6apm_is_adsp_ready after the APM service binds. No readiness check bypass.
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index ea6680925..3da5a8d59 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -889,7 +889,7 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	g_apm = apm;
+ 
+-	q6apm_get_apm_state(apm);
++	/* PRM checks readiness after APR installs our callback on probe return. */
+ 
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {

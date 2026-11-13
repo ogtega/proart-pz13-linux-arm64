@@ -1,0 +1,33 @@
+Subject: [PATCH] wifi: ath12k: recover a firmware crash only after thaw
+
+workqueue_aux only carries reset_work, which ath12k_mhi_op_status_cb()
+queues on MHI_CB_EE_RDDM. The MHI IRQs are IRQF_NO_SUSPEND on multi-MSI
+platforms, so a firmware crash seen during system suspend or resume starts
+a full recovery (coredump, power down, firmware download) while the PCIe
+controller is being turned off or re-initialised. On the ASUS ProArt PZ13
+(WCN7850 on pcie4) a crash right after a WoWLAN wake ended with
+"qmi failed set mode request, mode: 4, err = -110" and a bus wedge in
+dpm_resume. Make the queue freezable so the recovery runs after thaw.
+
+The non-WoW resume path does not depend on reset_work (it waits on
+restart_work from ab->workqueue, which stays non-freezable).
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 25987bc58..861fc4c91 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -2312,7 +2312,13 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
+ 	if (!ab->workqueue)
+ 		goto err_sc_free;
+ 
+-	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
++	/*
++	 * Only carries reset_work. Freezable so a firmware crash seen during
++	 * system suspend/resume (MHI IRQs are NO_SUSPEND) is recovered after
++	 * thaw, not by power-cycling the target mid-transition.
++	 */
++	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
++						    WQ_FREEZABLE | WQ_MEM_RECLAIM);
+ 	if (!ab->workqueue_aux)
+ 		goto err_free_wq;
+ 

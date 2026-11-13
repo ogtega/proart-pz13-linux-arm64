@@ -1,0 +1,35 @@
+Subject: [PATCH] drm/msm/adreno: resume runtime PM before restarting the scheduler
+
+adreno_system_resume() restarted the DRM scheduler before
+pm_runtime_force_resume(). Runtime PM is still disabled at that point, so a
+job queued across suspend (any running game) reaches msm_gpu_submit(), whose
+pm_runtime_get_sync() fails with -EACCES unnoticed, and msm_gpu_hw_init()
+then writes a powered-off GPU: a silent SoC reset shortly after resume on
+the PZ13 (Eden running), never with an idle desktop. Mirror the suspend
+order: power first, then the scheduler.
+
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 7108d4aa5..8dbf71f35 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -394,12 +394,19 @@ static int adreno_system_suspend(struct device *dev)
+ static int adreno_system_resume(struct device *dev)
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
++	int ret;
+ 
+ 	if (!gpu)
+ 		return 0;
+ 
++	/*
++	 * Runtime PM stays disabled until pm_runtime_force_resume(); a job the
++	 * scheduler runs before that gets -EACCES from pm_runtime_get_sync()
++	 * and msm_gpu_submit() then programs a powered-off GPU.
++	 */
++	ret = pm_runtime_force_resume(dev);
+ 	resume_scheduler(gpu);
+-	return pm_runtime_force_resume(dev);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops adreno_pm_ops = {

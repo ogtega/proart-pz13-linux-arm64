@@ -1,0 +1,20 @@
+{
+  "upstream_url": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git",
+  "upstream_ref": "next-20261014",
+  "upstream_commit": "d419d682257d813f6cb7a28e42b35d0edf4ad038",
+  "reference_image": "Image85/p11, October 22 2026",
+  "snapshot_note": "Source export for review; not a byte-for-byte reproduction of the installed image. Excludes unrelated netfilter/litmus working-tree differences. Board source is saved p10 with portable camera include; p11 clocks are in the hamoa patch.",
+  "config_changes": [
+    "Development local version",
+    "No embedded private initramfs",
+    "No bundled/embedded firmware"
+  ],
+  "sha256": {
+    "kernel/COPYING": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+    "kernel/config.pz13": "97ffba330733d8db352c6afe53dd229358d4160332c7104550812eafb875ef45",
+    "kernel/dts/pz13-camera.dtsi": "d3883761b77790fe923fa580dbbaab23f11286180c59ad94b475a3e5ea58c003",
+    "kernel/dts/x1p42100-asus-proart-pz13.dts": "3e5aee2d68a73326f0ea1685d0366b98d16e1b68e45fe596ff9ad54cf291ca23",
+    "kernel/patches/pz13-next-20261014.patch": "c4fbf96934db8455ea58e9b63d74f4edf4f0baf6f232d90a38bd0e8b244455b1",
+    "kernel/patches/series": "de3bfe97a8683d5d8e31fbd4200add163b08f01a9e20d5e1b98fd79a83bd2b4a"
+  }
+}

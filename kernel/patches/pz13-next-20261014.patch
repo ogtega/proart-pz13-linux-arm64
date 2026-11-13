@@ -1,0 +1,2229 @@
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index 121ca557c..2ce50c608 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -1306,6 +1306,7 @@ properties:
+ 
+       - items:
+           - enum:
++              - asus,proart-pz13
+               - asus,vivobook-s15-x1p4
+               - hp,omnibook-x14-fe1
+               - lenovo,thinkbook-16
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 88230c4e0..2e6a61757 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -507,6 +507,8 @@ x1e80100-microsoft-romulus15-el2-dtbs	:= x1e80100-microsoft-romulus15.dtb x1-el2
+ dtb-$(CONFIG_ARCH_QCOM)	+= x1e80100-microsoft-romulus15.dtb x1e80100-microsoft-romulus15-el2.dtb
+ x1e80100-qcp-el2-dtbs	:= x1e80100-qcp.dtb x1-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= x1e80100-qcp.dtb x1e80100-qcp-el2.dtb
++x1p42100-asus-proart-pz13-el2-dtbs	:= x1p42100-asus-proart-pz13.dtb x1-el2.dtbo
++dtb-$(CONFIG_ARCH_QCOM)	+= x1p42100-asus-proart-pz13.dtb x1p42100-asus-proart-pz13-el2.dtb
+ x1p42100-asus-vivobook-s15-el2-dtbs	:= x1p42100-asus-vivobook-s15.dtb x1-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= x1p42100-asus-vivobook-s15.dtb x1p42100-asus-vivobook-s15-el2.dtb
+ x1p42100-asus-zenbook-a14-el2-dtbs	:= x1p42100-asus-zenbook-a14.dtb x1-el2.dtbo
+diff --git a/arch/arm64/boot/dts/qcom/hamoa.dtsi b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+index 48f47aa6b..92947a940 100644
+--- a/arch/arm64/boot/dts/qcom/hamoa.dtsi
++++ b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+@@ -5263,7 +5263,15 @@ usb_1_ss0: usb@a600000 {
+ 				 <&gcc GCC_AGGRE_USB_NOC_AXI_CLK>,
+ 				 <&gcc GCC_CFG_NOC_USB_ANOC_NORTH_AHB_CLK>,
+ 				 <&gcc GCC_CFG_NOC_USB_ANOC_SOUTH_AHB_CLK>,
+-				 <&gcc GCC_SYS_NOC_USB_AXI_CLK>;
++				 <&gcc GCC_SYS_NOC_USB_AXI_CLK>,
++				 /*
++				  * The USB3_0 master sits on usb_south_anoc like the
++				  * other controllers, which all hold the aggre NoC AXI
++				  * clocks; without them a600000's xHC loses its bus
++				  * when a400000 gates them (suspend -22, "HC died").
++				  */
++				 <&gcc GCC_AGGRE_NOC_USB_NORTH_AXI_CLK>,
++				 <&gcc GCC_AGGRE_NOC_USB_SOUTH_AXI_CLK>;
+ 			clock-names = "cfg_noc",
+ 				      "core",
+ 				      "iface",
+@@ -5272,7 +5280,9 @@ usb_1_ss0: usb@a600000 {
+ 				      "noc_aggr",
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south",
+-				      "noc_sys";
++				      "noc_sys",
++				      "noc_aggr_north_axi",
++				      "noc_aggr_south_axi";
+ 
+ 			assigned-clocks = <&gcc GCC_USB30_PRIM_MOCK_UTMI_CLK>,
+ 					  <&gcc GCC_USB30_PRIM_MASTER_CLK>;
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 43e250fae..36342fdfd 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2225,6 +2225,7 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+  + any potential issues with this, only allow validated machines for now.
+  */
+ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
++	{ .compatible = "asus,proart-pz13" },
+ 	{ .compatible = "asus,vivobook-s15" },
+ 	{ .compatible = "asus,vivobook-s15-x1p4" },
+ 	{ .compatible = "asus,zenbook-a14-ux3407na" },
+diff --git a/drivers/gpu/drm/bridge/aux-hpd-bridge.c b/drivers/gpu/drm/bridge/aux-hpd-bridge.c
+index a2e525aa5..225a3c19e 100644
+--- a/drivers/gpu/drm/bridge/aux-hpd-bridge.c
++++ b/drivers/gpu/drm/bridge/aux-hpd-bridge.c
+@@ -18,6 +18,8 @@ static DEFINE_IDA(drm_aux_hpd_bridge_ida);
+ struct drm_aux_hpd_bridge_data {
+ 	struct drm_bridge bridge;
+ 	struct device *dev;
++	/* last status reported by the owner, replayed when HPD gets enabled */
++	enum drm_connector_status status;
+ };
+ 
+ static void drm_aux_hpd_bridge_release(struct device *dev)
+@@ -154,10 +156,26 @@ void drm_aux_hpd_bridge_notify(struct device *dev, enum drm_connector_status sta
+ 	if (!data)
+ 		return;
+ 
++	data->status = status;
+ 	drm_bridge_hpd_notify(&data->bridge, status);
+ }
+ EXPORT_SYMBOL_GPL(drm_aux_hpd_bridge_notify);
+ 
++/*
++ * The owner (e.g. pmic_glink_altmode) may report the connection before the
++ * display driver has attached its connector and enabled HPD; such an event is
++ * dropped by drm_bridge_hpd_notify(). Replay it once HPD is enabled, otherwise
++ * a sink plugged at boot stays "disconnected" until it is replugged.
++ */
++static void drm_aux_hpd_bridge_hpd_enable(struct drm_bridge *bridge)
++{
++	struct drm_aux_hpd_bridge_data *data =
++		container_of(bridge, struct drm_aux_hpd_bridge_data, bridge);
++
++	if (data->status == connector_status_connected)
++		drm_bridge_hpd_notify(bridge, data->status);
++}
++
+ static int drm_aux_hpd_bridge_attach(struct drm_bridge *bridge,
+ 				     struct drm_encoder *encoder,
+ 				     enum drm_bridge_attach_flags flags)
+@@ -170,6 +188,7 @@ static const struct drm_bridge_funcs drm_aux_hpd_bridge_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+ 	.attach	= drm_aux_hpd_bridge_attach,
++	.hpd_enable = drm_aux_hpd_bridge_hpd_enable,
+ };
+ 
+ static int drm_aux_hpd_bridge_probe(struct auxiliary_device *auxdev,
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 7108d4aa5..8dbf71f35 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -394,12 +394,19 @@ static int adreno_system_suspend(struct device *dev)
+ static int adreno_system_resume(struct device *dev)
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
++	int ret;
+ 
+ 	if (!gpu)
+ 		return 0;
+ 
++	/*
++	 * Runtime PM stays disabled until pm_runtime_force_resume(); a job the
++	 * scheduler runs before that gets -EACCES from pm_runtime_get_sync()
++	 * and msm_gpu_submit() then programs a powered-off GPU.
++	 */
++	ret = pm_runtime_force_resume(dev);
+ 	resume_scheduler(gpu);
+-	return pm_runtime_force_resume(dev);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops adreno_pm_ops = {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 77a2d1f67..6de8fa40e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1512,6 +1512,24 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
+ 			new_crtc_state->mode_changed = true;
+ 	}
+ 
++	/*
++	 * A colour-management change that adds or drops the DSPP requirement
++	 * needs new HW blocks (LM/DSPP are reserved as a pair). Reallocating
++	 * them underneath a running encoder is not an option: the INTF keeps
++	 * scanning out through the old CTL/LM while the new ones get flushed,
++	 * and the display stalls with the CTL_FLUSH bits never clearing. Turn
++	 * it into a full modeset so the encoder is disabled and re-enabled on
++	 * the new blocks.
++	 */
++	if (new_crtc_state->color_mgmt_changed && old_crtc_state->enable) {
++		struct dpu_crtc_state *old_cstate = to_dpu_crtc_state(old_crtc_state);
++		bool had_dspp = old_cstate->num_mixers && old_cstate->mixers[0].hw_dspp;
++		bool wants_dspp = new_crtc_state->ctm || new_crtc_state->gamma_lut;
++
++		if (had_dspp != wants_dspp)
++			new_crtc_state->mode_changed = true;
++	}
++
+ 	if ((clone_mode_requested && !clone_mode_enabled) ||
+ 	    (!clone_mode_requested && clone_mode_enabled))
+ 		new_crtc_state->mode_changed = true;
+@@ -1534,9 +1552,13 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 
+ 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+ 
+-	/* don't reallocate resources if only ACTIVE has beeen changed */
+-	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+-	    crtc_state->color_mgmt_changed) {
++	/*
++	 * Don't reallocate resources if only ACTIVE or the colour management
++	 * state changed: a running CRTC must keep its CTL/LM/PP (a DSPP
++	 * requirement change is promoted to a full modeset by
++	 * dpu_crtc_check_mode_changed()).
++	 */
++	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
+ 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
+ 		if (rc < 0)
+ 			return rc;
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index abd3dcdad..34dda6f79 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2383,6 +2383,7 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	struct msm_dp_ctrl_private *ctrl;
+ 	u32 rate;
+ 	int link_train_max_retries = 5;
++	bool retried_same = false;
+ 	u32 const phy_cts_pixel_clk_khz = 148500;
+ 	u8 link_status[DP_LINK_STATUS_SIZE];
+ 	unsigned int training_step;
+@@ -2426,11 +2427,24 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			/* training completed successfully */
+ 			break;
+ 		} else if (training_step == DP_TRAINING_1) {
+-			/* link train_1 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			/*
++			 * link train_1 failed. The native HPD pin is unused on
++			 * USB-C ports (HPD comes through the aux-hpd bridge), so
++			 * use AUX reachability as the "still connected" test.
++			 */
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
++			/*
++			 * PZ13: at boot the upper lane pair is not always ready
++			 * when training starts (lanes 0/1 reach CR, 2/3 do not);
++			 * retry once with the same parameters before down-shifting.
++			 */
++			if (!retried_same) {
++				retried_same = true;
++				msleep(100);
++				goto reinit;
++			}
+ 
+ 			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
+ 			if (rc < 0) { /* already in RBR = 1.6G */
+@@ -2452,10 +2466,15 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			}
+ 		} else if (training_step == DP_TRAINING_2) {
+ 			/* link train_2 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
++			if (!retried_same) {
++				retried_same = true;
++				msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++				msleep(100);
++				goto reinit;
++			}
+ 
+ 			if (!drm_dp_clock_recovery_ok(link_status,
+ 					ctrl->link->link_params.num_lanes))
+@@ -2472,6 +2491,7 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+ 		}
+ 
++reinit:
+ 		rc = msm_dp_ctrl_reinitialize_mainlink(ctrl, panel);
+ 		if (rc) {
+ 			DRM_ERROR("Failed to reinitialize mainlink. rc=%d\n", rc);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 9299ce616..e5975d7b0 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -260,13 +260,24 @@ static int msm_dp_display_lttpr_init(struct msm_dp_display_private *dp, u8 *dpcd
+ 		return 0;
+ 
+ 	lttpr_count = drm_dp_lttpr_count(dp->link->lttpr_common_caps);
+-	rc = drm_dp_lttpr_init(dp->aux, lttpr_count);
+-	if (rc) {
+-		DRM_ERROR("failed to set LTTPRs transparency mode, rc=%d\n", rc);
+-		return 0;
++
++	/*
++	 * PZ13 bring-up: keep the repeater(s) in transparent mode and train the sink
++	 * only. Non-transparent training of the PS8830 Type-C retimer ("phy 1")
++	 * timed out in channel equalization on 6 of 10 boots
++	 * ("link training #2 on phy 1 failed. ret=-110"), and the retry loop in
++	 * msm_dp_ctrl_on_link() gives up at once because it checks the (unused)
++	 * native HPD pin. Transparent mode is what this hardware ran before LTTPR
++	 * support was added.
++	 */
++	if (lttpr_count) {
++		rc = drm_dp_lttpr_set_transparent_mode(dp->aux, true);
++		if (rc)
++			DRM_ERROR("failed to set LTTPRs transparent mode, rc=%d\n", rc);
++		drm_dbg_dp(dp->drm_dev, "%d LTTPR(s) kept transparent\n", lttpr_count);
+ 	}
+ 
+-	return lttpr_count;
++	return 0;
+ }
+ 
+ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
+index a9537b7bb..196702761 100644
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -232,6 +232,7 @@
+ #define USB_DEVICE_ID_ASUSTEK_ROG_NKEY_ALLY		0x1abe
+ #define USB_DEVICE_ID_ASUSTEK_ROG_NKEY_ALLY_X		0x1b4c
+ #define USB_DEVICE_ID_ASUSTEK_ROG_CLAYMORE_II_KEYBOARD	0x196b
++#define USB_DEVICE_ID_ASUSTEK_PROART_PZ13_KEYBOARD	0x1b6e
+ #define USB_DEVICE_ID_ASUSTEK_FX503VD_KEYBOARD	0x1869
+ #define USB_DEVICE_ID_ASUSTEK_XGM_2022	0x1970
+ #define USB_DEVICE_ID_ASUSTEK_XGM_2023	0x1a9a
+diff --git a/drivers/hid/hid-multitouch.c b/drivers/hid/hid-multitouch.c
+index 4e19a0c4d..69b337302 100644
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -237,6 +237,7 @@ static void mt_post_parse(struct mt_device *td, struct mt_application *app);
+ #define MT_CLS_YOGABOOK9I			0x0115
+ #define MT_CLS_EGALAX_P80H84			0x0116
+ #define MT_CLS_ASUS_ROG_Z13_FOLIO		0x0117
++#define MT_CLS_ASUS_PROART_PZ13			0x0118
+ #define MT_CLS_SIS				0x0457
+ 
+ #define MT_DEFAULT_MAXCONTACT	10
+@@ -417,6 +418,16 @@ static const struct mt_class mt_classes[] = {
+ 			MT_QUIRK_CONFIDENCE |
+ 			MT_QUIRK_IGNORE_FEATURE_ID_MISMATCH,
+ 		.export_all_inputs = true },
++	{ .name = MT_CLS_ASUS_PROART_PZ13,
++		.quirks = MT_QUIRK_ALWAYS_VALID |
++			MT_QUIRK_IGNORE_DUPLICATES |
++			MT_QUIRK_HOVERING |
++			MT_QUIRK_CONTACT_CNT_ACCURATE |
++			MT_QUIRK_STICKY_FINGERS |
++			MT_QUIRK_WIN8_PTP_BUTTONS |
++			MT_QUIRK_CONFIDENCE |
++			MT_QUIRK_ASUS_CUSTOM_UP,
++		.export_all_inputs = true },
+ 	{ .name = MT_CLS_VTL,
+ 		.quirks = MT_QUIRK_ALWAYS_VALID |
+ 			MT_QUIRK_CONTACT_CNT_ACCURATE |
+@@ -1537,6 +1548,7 @@ static int mt_input_mapping(struct hid_device *hdev, struct hid_input *hi,
+ 		case 0x35: mt_map_key_clear(KEY_DISPLAY_OFF);		break;
+ 		case 0x6b: mt_map_key_clear(KEY_F21);			break;
+ 		case 0x6c: mt_map_key_clear(KEY_SLEEP);			break;
++		case 0xc7: mt_map_key_clear(KEY_KBDILLUMTOGGLE);	break;
+ 		default:
+ 			return -1;
+ 		}
+@@ -2306,6 +2318,12 @@ static const struct hid_device_id mt_devices[] = {
+ 			USB_VENDOR_ID_ASUSTEK,
+ 			USB_DEVICE_ID_ASUSTEK_T304_KEYBOARD) },
+ 
++	/* Asus ProArt PZ13 (HT5306QA) pogo keyboard touchpad + hotkeys */
++	{ .driver_data = MT_CLS_ASUS_PROART_PZ13,
++		HID_DEVICE(BUS_USB, HID_GROUP_MULTITOUCH_WIN_8,
++			USB_VENDOR_ID_ASUSTEK,
++			USB_DEVICE_ID_ASUSTEK_PROART_PZ13_KEYBOARD) },
++
+ 	/* Atmel panels */
+ 	{ .driver_data = MT_CLS_SERIAL,
+ 		MT_USB_DEVICE(USB_VENDOR_ID_ATMEL,
+diff --git a/drivers/media/i2c/ov13858.c b/drivers/media/i2c/ov13858.c
+index 5a49fa0ec..240fd629a 100644
+--- a/drivers/media/i2c/ov13858.c
++++ b/drivers/media/i2c/ov13858.c
+@@ -3,9 +3,12 @@
+ 
+ #include <linux/acpi.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+@@ -1034,9 +1037,17 @@ static const struct ov13858_mode supported_modes[] = {
+ 	}
+ };
+ 
++static const char * const ov13858_supply_names[] = {
++	"avdd",		/* Analog power */
++	"dovdd",	/* Digital I/O power */
++	"dvdd",		/* Digital core power */
++};
++
+ struct ov13858 {
+ 	struct device *dev;
+ 	struct clk *clk;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(ov13858_supply_names)];
++	struct gpio_desc *reset;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -1537,6 +1548,53 @@ static int ov13858_set_stream(struct v4l2_subdev *sd, int enable)
+ 	return ret;
+ }
+ 
++/*
++ * On ACPI platforms the firmware powers the sensor (no supplies, no reset GPIO: the regulators are dummies and
++ * these helpers only gate the clock). DT platforms need the explicit sequence.
++ */
++static int ov13858_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov13858 *ov13858 = to_ov13858(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ov13858->supplies),
++				    ov13858->supplies);
++	if (ret) {
++		dev_err(dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(ov13858->clk);
++	if (ret) {
++		dev_err(dev, "failed to enable clock: %d\n", ret);
++		regulator_bulk_disable(ARRAY_SIZE(ov13858->supplies),
++				       ov13858->supplies);
++		return ret;
++	}
++
++	/* Windows: 10 ms from MCLK on to reset release, then 30 ms before the first SCCB access */
++	usleep_range(10000, 10500);
++
++	gpiod_set_value_cansleep(ov13858->reset, 0);
++	usleep_range(30000, 30500);
++
++	return 0;
++}
++
++static int ov13858_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov13858 *ov13858 = to_ov13858(sd);
++
++	gpiod_set_value_cansleep(ov13858->reset, 1);
++	clk_disable_unprepare(ov13858->clk);
++	regulator_bulk_disable(ARRAY_SIZE(ov13858->supplies),
++			       ov13858->supplies);
++
++	return 0;
++}
++
+ /* Verify chip ID */
+ static int ov13858_identify_module(struct ov13858 *ov13858)
+ {
+@@ -1729,14 +1787,34 @@ static int ov13858_probe(struct i2c_client *client)
+ 				     "external clock %lu is not supported\n",
+ 				     freq);
+ 
++	ov13858->reset = devm_gpiod_get_optional(ov13858->dev, "reset",
++						 GPIOD_OUT_HIGH);
++	if (IS_ERR(ov13858->reset))
++		return dev_err_probe(ov13858->dev, PTR_ERR(ov13858->reset),
++				     "failed to get reset gpio\n");
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(ov13858_supply_names); i++)
++		ov13858->supplies[i].supply = ov13858_supply_names[i];
++
++	ret = devm_regulator_bulk_get(ov13858->dev,
++				      ARRAY_SIZE(ov13858->supplies),
++				      ov13858->supplies);
++	if (ret)
++		return dev_err_probe(ov13858->dev, ret,
++				     "failed to get regulators\n");
++
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&ov13858->sd, client, &ov13858_subdev_ops);
+ 
++	ret = ov13858_power_on(ov13858->dev);
++	if (ret)
++		return ret;
++
+ 	/* Check module identity */
+ 	ret = ov13858_identify_module(ov13858);
+ 	if (ret) {
+ 		dev_err(ov13858->dev, "failed to find sensor: %d\n", ret);
+-		return ret;
++		goto error_power_off;
+ 	}
+ 
+ 	/* Set default mode to max resolution */
+@@ -1744,7 +1822,7 @@ static int ov13858_probe(struct i2c_client *client)
+ 
+ 	ret = ov13858_init_controls(ov13858);
+ 	if (ret)
+-		return ret;
++		goto error_power_off;
+ 
+ 	/* Initialize subdev */
+ 	ov13858->sd.internal_ops = &ov13858_internal_ops;
+@@ -1766,8 +1844,8 @@ static int ov13858_probe(struct i2c_client *client)
+ 		goto error_media_entity;
+ 
+ 	/*
+-	 * Device is already turned on by i2c-core with ACPI domain PM.
+-	 * Enable runtime PM and turn off the device.
++	 * The device is powered (by i2c-core with ACPI domain PM, or by
++	 * ov13858_power_on() above). Enable runtime PM and turn it off.
+ 	 */
+ 	pm_runtime_set_active(ov13858->dev);
+ 	pm_runtime_enable(ov13858->dev);
+@@ -1782,6 +1860,9 @@ static int ov13858_probe(struct i2c_client *client)
+ 	ov13858_free_controls(ov13858);
+ 	dev_err(ov13858->dev, "%s failed:%d\n", __func__, ret);
+ 
++error_power_off:
++	ov13858_power_off(ov13858->dev);
++
+ 	return ret;
+ }
+ 
+@@ -1795,8 +1876,14 @@ static void ov13858_remove(struct i2c_client *client)
+ 	ov13858_free_controls(ov13858);
+ 
+ 	pm_runtime_disable(ov13858->dev);
++	if (!pm_runtime_status_suspended(ov13858->dev))
++		ov13858_power_off(ov13858->dev);
++	pm_runtime_set_suspended(ov13858->dev);
+ }
+ 
++static DEFINE_RUNTIME_DEV_PM_OPS(ov13858_pm_ops, ov13858_power_off,
++				 ov13858_power_on, NULL);
++
+ static const struct i2c_device_id ov13858_id_table[] = {
+ 	{ .name = "ov13858" },
+ 	{ }
+@@ -1813,10 +1900,18 @@ static const struct acpi_device_id ov13858_acpi_ids[] = {
+ MODULE_DEVICE_TABLE(acpi, ov13858_acpi_ids);
+ #endif
+ 
++static const struct of_device_id ov13858_of_match[] = {
++	{ .compatible = "ovti,ov13858" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov13858_of_match);
++
+ static struct i2c_driver ov13858_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov13858",
++		.pm = pm_ptr(&ov13858_pm_ops),
+ 		.acpi_match_table = ACPI_PTR(ov13858_acpi_ids),
++		.of_match_table = ov13858_of_match,
+ 	},
+ 	.probe = ov13858_probe,
+ 	.remove = ov13858_remove,
+diff --git a/drivers/media/i2c/ov5675.c b/drivers/media/i2c/ov5675.c
+index c5eb07576..068a56e9b 100644
+--- a/drivers/media/i2c/ov5675.c
++++ b/drivers/media/i2c/ov5675.c
+@@ -465,6 +465,8 @@ static const struct ov5675_link_freq_config link_freq_configs[] = {
+ 	}
+ };
+ 
++static int ov5675_defer_count;
++
+ static const struct ov5675_mode supported_modes[] = {
+ 	{
+ 		.width = 2592,
+@@ -1008,8 +1010,12 @@ static int ov5675_power_on(struct device *dev)
+ 	/* Worst case quiesence gap is 1.365 milliseconds @ 6MHz XVCLK
+ 	 * Add an additional threshold grace period to ensure reset
+ 	 * completion before initiating our first I2C transaction.
++	 *
++	 * pz13: 1.5 ms made the chip-ID read fail with -EIO on ~50 % of
++	 * boots (PM8010 rails + MCLK straight out of a cold start); the
++	 * Windows sequence waits 8 ms after releasing reset.
+ 	 */
+-	usleep_range(1500, 1600);
++	usleep_range(8000, 8500);
+ 
+ 	return 0;
+ }
+@@ -1297,6 +1303,18 @@ static int ov5675_probe(struct i2c_client *client)
+ 	full_power = acpi_dev_state_d0(ov5675->dev);
+ 	if (full_power) {
+ 		ret = ov5675_identify_module(ov5675);
++		/*
++		 * pz13: the front camera hangs off eGPIO pins (aon_cci 235/236,
++		 * reset 237) whose ownership the ADSP flips to the island while
++		 * it boots. A probe that lands in that window gets -EIO from the
++		 * CCI; deferring re-applies the pinctrl state on the next attempt.
++		 * ponytail: static counter, one instance on this board.
++		 */
++		if (ret == -EIO && ov5675_defer_count++ < 20) {
++			dev_info(ov5675->dev, "sensor not answering, deferring probe (%d)\n", ov5675_defer_count);
++			ret = -EPROBE_DEFER;
++			goto probe_power_off;
++		}
+ 		if (ret) {
+ 			dev_err(ov5675->dev, "failed to find sensor: %d", ret);
+ 			goto probe_power_off;
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index c54185c93..64e39903c 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5809,6 +5809,28 @@ static const struct camss_resources x1e80100_resources = {
+ 	.vfe_num = ARRAY_SIZE(vfe_res_x1e80100),
+ };
+ 
++/*
++ * X1P42100 (Purwa): Titan with IFE0/CSID0 + IFE_LITE0/CSID_LITE0, no IFE1/CSID1 (camcc has no IFE_1 clocks or
++ * GDSC; the Windows _CRS drops their interrupts) and only CSIPHY0/CSIPHY4 bonded out. Reuse the X1E80100 tables,
++ * trimmed to their first CSID and VFE so that nothing touches the missing blocks. The CSIPHY table stays complete
++ * because DT port numbers index it (port@3 = CSIPHY4).
++ */
++static const struct camss_resources x1p42100_resources = {
++	.version = CAMSS_X1E80100,
++	.pd_name = "top",
++	.csiphy_res = csiphy_res_x1e80100,
++	.tpg_res = tpg_res_x1e80100,
++	.csid_res = csid_res_x1e80100,
++	.vfe_res = vfe_res_x1e80100,
++	.csid_wrapper_res = &csid_wrapper_res_x1e80100,
++	.icc_res = icc_res_x1e80100,
++	.icc_path_num = ARRAY_SIZE(icc_res_x1e80100),
++	.csiphy_num = ARRAY_SIZE(csiphy_res_x1e80100),
++	.tpg_num = ARRAY_SIZE(tpg_res_x1e80100),
++	.csid_num = 1,	/* CSID0 */
++	.vfe_num = 1,	/* IFE0 */
++};
++
+ static const struct of_device_id camss_dt_match[] = {
+ 	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
+ 	{ .compatible = "qcom,msm8939-camss", .data = &msm8939_resources },
+@@ -5828,6 +5850,7 @@ static const struct of_device_id camss_dt_match[] = {
+ 	{ .compatible = "qcom,sm8550-camss", .data = &sm8550_resources },
+ 	{ .compatible = "qcom,sm8650-camss", .data = &sm8650_resources },
+ 	{ .compatible = "qcom,x1e80100-camss", .data = &x1e80100_resources },
++	{ .compatible = "qcom,x1p42100-camss", .data = &x1p42100_resources },
+ 	{ .compatible = "qcom,glymur-camss", .data = &x1e80100_resources },
+ 	{ }
+ };
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 25987bc58..861fc4c91 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1501,7 +1501,7 @@ void ath12k_core_halt(struct ath12k *ar)
+ 
+ 	ath12k_mac_scan_finish(ar);
+ 	ath12k_mac_peer_cleanup_all(ar);
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
+ 	cancel_work_sync(&ar->regd_update_work);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ab->rfkill_work);
+@@ -2312,7 +2312,13 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
+ 	if (!ab->workqueue)
+ 		goto err_sc_free;
+ 
+-	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
++	/*
++	 * Only carries reset_work. Freezable so a firmware crash seen during
++	 * system suspend/resume (MHI IRQs are NO_SUSPEND) is recovered after
++	 * thaw, not by power-cycling the target mid-transition.
++	 */
++	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
++						    WQ_FREEZABLE | WQ_MEM_RECLAIM);
+ 	if (!ab->workqueue_aux)
+ 		goto err_free_wq;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index 99d71dab7..5a608bbfa 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -627,7 +627,7 @@ struct ath12k {
+ 		struct completion started;
+ 		struct completion completed;
+ 		struct completion on_channel;
+-		struct delayed_work timeout;
++		struct wiphy_delayed_work timeout;
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
+ 		int roc_freq;
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 01f8c6572..cbe52a4c2 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -5238,7 +5238,7 @@ void __ath12k_mac_scan_finish(struct ath12k *ar)
+ 			ieee80211_remain_on_channel_expired(hw);
+ 		fallthrough;
+ 	case ATH12K_SCAN_STARTING:
+-		cancel_delayed_work(&ar->scan.timeout);
++		timer_delete(&ar->scan.timeout.timer);
+ 		complete_all(&ar->scan.completed);
+ 		wiphy_work_queue(ar->ah->hw->wiphy, &ar->scan.vdev_clean_wk);
+ 		break;
+@@ -5330,14 +5330,13 @@ static void ath12k_scan_abort(struct ath12k *ar)
+ 	spin_unlock_bh(&ar->data_lock);
+ }
+ 
+-static void ath12k_scan_timeout_work(struct work_struct *work)
++static void ath12k_scan_timeout_work(struct wiphy *wiphy, struct wiphy_work *work)
+ {
+ 	struct ath12k *ar = container_of(work, struct ath12k,
+ 					 scan.timeout.work);
+ 
+-	wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
++	lockdep_assert_wiphy(wiphy);
+ 	ath12k_scan_abort(ar);
+-	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+ }
+ 
+ static void ath12k_mac_scan_send_complete(struct ath12k *ar,
+@@ -5366,6 +5365,7 @@ static void ath12k_scan_vdev_clean_work(struct wiphy *wiphy, struct wiphy_work *
+ 
+ 	lockdep_assert_wiphy(wiphy);
+ 
++	wiphy_delayed_work_cancel(wiphy, &ar->scan.timeout);
+ 	arvif = ar->scan.arvif;
+ 
+ 	/* The scan vdev has already been deleted. This can occur when a
+@@ -5748,7 +5748,7 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac scan started");
+ 
+ 	/* Add a margin to account for event/command processing */
+-	ieee80211_queue_delayed_work(ath12k_ar_to_hw(ar), &ar->scan.timeout,
++	wiphy_delayed_work_queue(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout,
+ 				     msecs_to_jiffies(arg->max_scan_time +
+ 						      ATH12K_MAC_SCAN_TIMEOUT_MSECS));
+ 
+@@ -5868,7 +5868,9 @@ void ath12k_mac_op_cancel_hw_scan(struct ieee80211_hw *hw,
+ 
+ 		ath12k_scan_abort(ar);
+ 
+-		cancel_delayed_work_sync(&ar->scan.timeout);
++		wiphy_delayed_work_cancel(hw->wiphy, &ar->scan.timeout);
++		/* Report completion before mac80211 suspends the wiphy. */
++		wiphy_work_flush(hw->wiphy, &ar->scan.vdev_clean_wk);
+ 	}
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_cancel_hw_scan);
+@@ -10019,7 +10021,7 @@ static void ath12k_mac_stop(struct ath12k *ar)
+ 
+ 	clear_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags);
+ 
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
+ 	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ar->regd_update_work);
+@@ -13954,7 +13956,7 @@ int ath12k_mac_op_cancel_remain_on_channel(struct ieee80211_hw *hw,
+ 
+ 	ath12k_scan_abort(ar);
+ 
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
+ 	wiphy_work_flush(hw->wiphy, &ar->scan.vdev_clean_wk);
+ 
+ 	return 0;
+@@ -14089,7 +14091,7 @@ int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	ieee80211_queue_delayed_work(hw, &ar->scan.timeout,
++	wiphy_delayed_work_queue(hw->wiphy, &ar->scan.timeout,
+ 				     msecs_to_jiffies(duration));
+ 
+ 	return 0;
+@@ -15227,7 +15229,7 @@ static void ath12k_mac_setup(struct ath12k *ar)
+ 	ar->thermal.temperature = 0;
+ 	ar->thermal.hwmon_dev = NULL;
+ 
+-	INIT_DELAYED_WORK(&ar->scan.timeout, ath12k_scan_timeout_work);
++	wiphy_delayed_work_init(&ar->scan.timeout, ath12k_scan_timeout_work);
+ 	wiphy_work_init(&ar->scan.vdev_clean_wk, ath12k_scan_vdev_clean_work);
+ 	INIT_WORK(&ar->regd_channel_update_work, ath12k_regd_update_chan_list_work);
+ 	INIT_LIST_HEAD(&ar->regd_channel_update_queue);
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 187f0cd11..5f9ed74ea 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2631,6 +2631,7 @@ struct qmp_combo {
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
+ 	unsigned int usb_init_count;
++	bool usb_bypassed_pcs;
+ 
+ 	struct phy *dp_phy;
+ 	unsigned int dp_aux_cfg;
+@@ -2650,6 +2651,7 @@ struct qmp_combo {
+ 	enum typec_orientation orientation;
+ 
+ 	struct typec_mux_dev *mux;
++	bool typec_mode_known;
+ };
+ 
+ static void qmp_v3_dp_aux_init(struct qmp_combo *qmp);
+@@ -4346,6 +4348,11 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 	unsigned int val;
+ 	int ret;
+ 
++	/* The UTMI-only controller cannot use USB3 after a DP-only boot. */
++	if (qmp->qmpphy_mode != QMPPHY_MODE_USB4 &&
++	    (qmp->usb_bypassed_pcs || qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY))
++		return 0;
++
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		pcs = qmp->usb4_pcs;
+ 		serdes = qmp->usb4_serdes;
+@@ -4407,14 +4414,11 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+-		goto err_disable_pipe_clk;
++		qphy_setbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
++		qphy_clrbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
+ 	}
+ 
+-	return 0;
+-
+-err_disable_pipe_clk:
+-	clk_disable_unprepare(qmp->pipe_clk);
+-
++	/* pipe_clk belongs to com_init/com_exit, including failure cleanup. */
+ 	return ret;
+ }
+ 
+@@ -4424,6 +4428,9 @@ static int qmp_combo_usb_power_off(struct phy *phy)
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs = qmp->pcs;
+ 
++	if (qmp->usb_bypassed_pcs && qmp->qmpphy_mode != QMPPHY_MODE_USB4)
++		return 0;
++
+ 	if (qmp->usb4_init_count)
+ 		pcs = qmp->usb4_pcs;
+ 
+@@ -4441,12 +4448,16 @@ static int qmp_combo_usb_power_off(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
++
+ static int qmp_combo_usb_init(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	enum qmpphy_mode wanted;
+ 	int ret;
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
++	wanted = qmp->qmpphy_mode;
+ 
+ 	/* USB4 mode takes precedence, do not reprogram the PHY in that case */
+ 	if (qmp->usb4_init_count) {
+@@ -4455,10 +4466,43 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 		return 0;
+ 	}
+ 
++	if (wanted == QMPPHY_MODE_DP_ONLY)
++		qmp->usb_bypassed_pcs = true;
++
++	/*
++	 * A DP-only mode request that arrived before the first init (cached by
++	 * qmp_combo_typec_mux_set()) must not be used for the initial bring-up:
++	 * qmp_combo_com_init() then keeps the USB3 PCS in reset and
++	 * qmp_combo_usb_power_on() waits for a PHYSTATUS that never comes
++	 * ("phy initialization timed-out" at ~32 s on the ASUS ProArt PZ13),
++	 * so dwc3-qcom fails "failed to initialize core" for good and the
++	 * port loses USB2 as well (the NanoKVM on Type-C port 0). Bring the
++	 * PHY up in USB3+DP mode, as a plain USB attach would, and then switch
++	 * to DP-only exactly like a live re-plug (qmp_combo_reconfigure_phy()
++	 * powers the USB3 PCS off underneath the running controller).
++	 */
++	if (wanted == QMPPHY_MODE_DP_ONLY && !qmp->init_count)
++		qmp->qmpphy_mode = QMPPHY_MODE_USB3DP;
++
+ 	ret = qmp_combo_com_init(qmp, false);
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The DP side already brought the common block up in DP-only mode
++	 * (the DP driver initialised first, PZ13 "late dwc3 probe" boots): the
++	 * USB3 PCS is held in reset and qmp_combo_usb_power_on() would wait for
++	 * a PHYSTATUS that never comes. Do what a live USB3+DP -> DP-only switch
++	 * leaves behind (qmp_combo_reconfigure_phy() skips usb_power_on in
++	 * DP-only mode): report success with the USB3 lanes unpowered, the
++	 * controller then runs USB2 only.
++	 */
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY) {
++		dev_dbg(qmp->dev, "usb_init: DP-only mode, USB3 PCS left off\n");
++		qmp->usb_init_count++;
++		return 0;
++	}
++
+ 	ret = qmp_combo_usb_power_on(phy);
+ 	if (ret) {
+ 		qmp_combo_com_exit(qmp, false);
+@@ -4467,6 +4511,9 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 
+ 	qmp->usb_init_count++;
+ 
++	if (wanted == QMPPHY_MODE_DP_ONLY)
++		qmp_combo_reconfigure_phy(qmp, wanted);
++
+ 	return ret;
+ }
+ 
+@@ -4506,6 +4553,29 @@ static int qmp_combo_usb_set_mode(struct phy *phy, enum phy_mode mode, int submo
+ 	return 0;
+ }
+ 
++/*
++ * In DP-only mode (4-lane DP, live or cached by qmp_combo_typec_mux_set())
++ * the USB3 PCS stays powered off and provides no pipe clock: tell the USB
++ * controller so it can fall back to its UTMI clock (high-speed only). With a
++ * mode-switch, the answer is only valid once the Type-C mux reported a state.
++ */
++static int qmp_combo_usb_validate(struct phy *phy, enum phy_mode mode,
++				  int submode, union phy_configure_opts *opts)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (!qmp->typec_mode_known)
++		return -EPROBE_DEFER;
++
++	/* Latch the choice made by dwc3-qcom for this controller's lifetime. */
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
++		qmp->usb_bypassed_pcs = true;
++
++	return qmp->usb_bypassed_pcs ? -EBUSY : 0;
++}
++
+ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
+ {
+ 	dev_dbg(qmp->dev, "qmp_combo_reconfigure_phy: switching from qmpphy mode %d to %d\n",
+@@ -4629,6 +4699,7 @@ static const struct phy_ops qmp_combo_usb_phy_ops = {
+ 	.init		= qmp_combo_usb_init,
+ 	.exit		= qmp_combo_usb_exit,
+ 	.set_mode	= qmp_combo_usb_set_mode,
++	.validate	= qmp_combo_usb_validate,
+ 	.owner		= THIS_MODULE,
+ };
+ 
+@@ -5109,6 +5180,14 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
+ 
++	/*
++	 * SAFE is no answer for usb_validate(): on the PZ13 the ADSP reports a
++	 * DP port as SAFE/USB first and as DP-only 0.7-9.8 s later. Only a
++	 * definite USB or alt-mode state makes the mode known.
++	 */
++	if (state->alt || state->mode != TYPEC_STATE_SAFE)
++		qmp->typec_mode_known = true;
++
+ 	if (state->alt)
+ 		svid = state->alt->svid;
+ 	else
+@@ -5169,9 +5248,21 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 		return 0;
+ 	}
+ 
+-	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+-	if (!qmp->init_count)
++	/*
++	 * The mux still receives Type-C events, even if all PHYs are uninitialized.
++	 * Remember the requested mode so that the upcoming init programs the PHY
++	 * for it: on the ASUS ProArt PZ13 the ADSP's DP alt-mode notification
++	 * (TYPEC_DP_STATE_C, 4 lanes) races the USB controller's phy_init() by a
++	 * few ms at boot; when it came first the request was lost, the PHY came
++	 * up in the default USB3+DP combo mode and 4-lane DP link training failed
++	 * on the upper lane pair until the next re-plug (~60% of boots).
++	 */
++	if (!qmp->init_count) {
++		dev_dbg(qmp->dev, "typec_mux_set: PHY not initialized, caching qmpphy mode %d\n",
++			new_mode);
++		qmp->qmpphy_mode = new_mode;
+ 		return 0;
++	}
+ 
+ 	return qmp_combo_reconfigure_phy(qmp, new_mode);
+ }
+@@ -5551,6 +5642,7 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 		goto err_node_put;
+ 
+ 	qmp->qmpphy_mode = QMPPHY_MODE_USB3DP;
++	qmp->typec_mode_known = !of_property_present(dev->of_node, "mode-switch");
+ 
+ 	if (of_property_present(dev->of_node, "mode-switch") ||
+ 	    of_property_present(dev->of_node, "orientation-switch")) {
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+index 9cfabf474..99737d70b 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -4058,6 +4058,7 @@ struct qmp_pcie {
+ 	const struct qmp_phy_cfg *cfg;
+ 	bool tcsr_4ln_config;
+ 	bool skip_init;
++	bool fw_state_checked;
+ 
+ 	void __iomem *serdes;
+ 	void __iomem *pcs;
+@@ -5718,6 +5719,22 @@ static int qmp_pcie_init(struct phy *phy)
+ 	bool skip_reset;
+ 	int ret;
+ 
++	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
++	if (ret) {
++		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
++		return ret;
++	}
++
++	/*
++	 * The register reads below need cfg_ahb (and the PHY running needs
++	 * ref/rchng). This runs from the controller's probe, so if the
++	 * unused-clock sweep came first these clocks are off by now: enable
++	 * them before trusting anything read back from the PHY.
++	 */
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
++	if (ret)
++		goto err_disable_regulators;
++
+ 	/*
+ 	 * We can skip PHY initialization if all of the following conditions
+ 	 * are met:
+@@ -5734,15 +5751,36 @@ static int qmp_pcie_init(struct phy *phy)
+ 	skip_reset = qmp->skip_init && !qphy_checkbits(pcs, cfg->regs[QPHY_PCS_STATUS],
+ 							    cfg->phy_status);
+ 
+-	if (!qmp->skip_init && !cfg->tbls.serdes_num) {
+-		dev_err(qmp->dev, "Init sequence not available\n");
+-		return -ENODATA;
++	/*
++	 * First init only (later inits are resumes that rely on the retained
++	 * config): reuse a bootloader-started PHY only if it is still running.
++	 * If its clocks were gated in the meantime, do the full init.
++	 */
++	if (!qmp->fw_state_checked) {
++		qmp->fw_state_checked = true;
++		dev_info(qmp->dev, "bootloader state: start 0x%x pwrdn 0x%x status 0x%x -> skip_init %d\n",
++			 readl(pcs + cfg->regs[QPHY_START_CTRL]),
++			 readl(pcs + cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL]),
++			 readl(pcs + cfg->regs[QPHY_PCS_STATUS]), qmp->skip_init && skip_reset);
++		/*
++		 * PCS_STATUS cannot tell a healthy bootloader PHY from one whose
++		 * clocks were gated by the late unused-clock sweep (ASUS PZ13:
++		 * pcie4 reads 0x86 vs 0x84, both "ready" by cfg->phy_status, and
++		 * the WCN7850 link then never leaves Polling). The full init is
++		 * what every D3cold resume runs anyway, so run it once at boot.
++		 * PHYs without an init sequence in the driver must keep skipping.
++		 */
++		if (qmp->skip_init && cfg->tbls.serdes_num) {
++			dev_info(qmp->dev, "bootloader PHY: full init at first use\n");
++			qmp->skip_init = false;
++			skip_reset = false;
++		}
+ 	}
+ 
+-	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
+-	if (ret) {
+-		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
+-		return ret;
++	if (!qmp->skip_init && !cfg->tbls.serdes_num) {
++		dev_err(qmp->dev, "Init sequence not available\n");
++		ret = -ENODATA;
++		goto err_disable_clks;
+ 	}
+ 
+ 	/*
+@@ -5753,7 +5791,7 @@ static int qmp_pcie_init(struct phy *phy)
+ 		ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+ 		if (ret) {
+ 			dev_err(qmp->dev, "reset assert failed\n");
+-			goto err_disable_regulators;
++			goto err_disable_clks;
+ 		}
+ 	}
+ 
+@@ -5775,15 +5813,13 @@ static int qmp_pcie_init(struct phy *phy)
+ 		}
+ 	}
+ 
+-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
+-	if (ret)
+-		goto err_assert_reset;
+-
+ 	return 0;
+ 
+ err_assert_reset:
+ 	if (!qmp->skip_init)
+ 		reset_control_bulk_assert(cfg->num_resets, qmp->resets);
++err_disable_clks:
++	clk_bulk_disable_unprepare(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
+ err_disable_regulators:
+ 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+ 
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index a7237ba09..455486360 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -704,7 +704,7 @@ static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr,
+ 		battmgr->info.charge_ctrl_end = target_soc;
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, int end_soc)
+@@ -725,7 +725,7 @@ static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, i
+ 		battmgr->info.charge_ctrl_end = end_soc;
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *battmgr)
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 2e1e39826..99cf2ef60 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1397,7 +1397,8 @@ static const struct qcom_pas_data x1e80100_cdsp_resource = {
+ 	.pas_id = 18,
+ 	.dtb_pas_id = 0x25,
+ 	.minidump_id = 7,
+-	.auto_boot = true,
++	/* Started by pz13-cdsp-start.service once the ADSP runs: an early start asserts. */
++	.auto_boot = false,
+ 	.proxy_pd_names = (char*[]){
+ 		"cx",
+ 		"mxc",
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 535c86191..ad7d20f88 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -201,6 +201,21 @@ config QCOM_SMP2P
+ 	  Say yes here to support the Qualcomm Shared Memory Point to Point
+ 	  protocol.
+ 
++config QCOM_SMP2P_SLEEPSTATE
++	tristate "Qualcomm SMP2P sleep-state notifier"
++	depends on QCOM_SMP2P && PM_SLEEP
++	help
++	  Drive the "sleepstate"/"sleepstate_see" SMP2P entries the ADSP firmware
++	  listens on, so remote subsystems learn when the APPS suspends (PZ13 patch 25).
++
++config QCOM_ADSP_SLEEP
++	tristate "Qualcomm ADSP sleep-notification probe"
++	depends on RPMSG && QCOM_PMIC_GLINK && QCOM_AOSS_QMP && PM_SLEEP && DEBUG_FS
++	help
++	  Bind the ADSP's sleepmon and power-limits GLink ports, log what they
++	  send, and send diagnostic payloads on them, the PMIC router or the AOSS
++	  QMP mailbox from debugfs or around suspend (PZ13 patch 26).
++
+ config QCOM_SMSM
+ 	tristate "Qualcomm Shared Memory State Machine"
+ 	depends on MAILBOX
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index bddd6f0a5..ad979ed8e 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -29,6 +29,8 @@ obj-$(CONFIG_QCOM_SMEM) +=	qcom_smem.o
+ obj-$(CONFIG_QCOM_SMEM_STATE) += smem_state.o
+ CFLAGS_smp2p.o := -I$(src)
+ obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
++obj-$(CONFIG_QCOM_SMP2P_SLEEPSTATE)	+= qcom_smp2p_sleepstate.o
++obj-$(CONFIG_QCOM_ADSP_SLEEP)	+= qcom_adsp_sleep.o
+ obj-$(CONFIG_QCOM_SMSM)	+= smsm.o
+ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
+ obj-$(CONFIG_QCOM_SPM)		+= spm.o
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index 84fd0c82c..f4e22a20f 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -149,6 +149,30 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+ }
+ EXPORT_SYMBOL_GPL(pmic_glink_send);
+ 
++static bool dump_rx;
++module_param(dump_rx, bool, 0644);
++MODULE_PARM_DESC(dump_rx, "log (ratelimited) every message received from the PMIC router");
++
++/**
++ * pmic_glink_send_raw() - send a pre-built message (header included) from no particular client
++ * @data: message, starting with a struct pmic_glink_hdr
++ * @len: length of @data
++ *
++ * For diagnostics (drivers/soc/qcom/qcom_adsp_sleep.c); replies to owners nobody
++ * registered are only visible with the dump_rx parameter.
++ */
++int pmic_glink_send_raw(void *data, size_t len)
++{
++	struct pmic_glink_client client = {};
++
++	guard(mutex)(&__pmic_glink_lock);
++	if (!__pmic_glink)
++		return -ENODEV;
++	client.pg = __pmic_glink;
++	return pmic_glink_send(&client, data, len);
++}
++EXPORT_SYMBOL_GPL(pmic_glink_send_raw);
++
+ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 				     int len, void *priv, u32 addr)
+ {
+@@ -163,6 +187,8 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	}
+ 
+ 	hdr = data;
++	if (dump_rx)	/* one line: atomic context, slow boot console */
++		pr_info_ratelimited("pmic_glink rx %d: %*ph\n", len, min(len, 64), data);
+ 
+ 	spin_lock_irqsave(&pg->client_lock, flags);
+ 	list_for_each_entry(client, &pg->clients, node) {
+diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
+index 465e5d231..991fb80dc 100644
+--- a/drivers/soc/qcom/pmic_glink_altmode.c
++++ b/drivers/soc/qcom/pmic_glink_altmode.c
+@@ -6,6 +6,8 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/bitfield.h>
+ #include <linux/cleanup.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -553,6 +555,40 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
+ 		dev_err(altmode->dev, "failed to request altmode notifications: %d\n", ret);
+ }
+ 
++/*
++ * PZ13 bring-up: debugfs "replug" re-requests the port states from the ADSP
++ * (ALTMODE_PAN_EN), which re-applies orientation, mux, retimer and HPD for
++ * every port: a software re-plug of all Type-C DP links.
++ */
++static ssize_t pmic_glink_altmode_replug_write(struct file *file, const char __user *buf,
++					       size_t count, loff_t *ppos)
++{
++	struct pmic_glink_altmode *altmode = file->private_data;
++	struct pmic_glink_altmode_port *alt_port;
++	int port;
++
++	for (port = 0; port < ARRAY_SIZE(altmode->ports); port++) {
++		alt_port = &altmode->ports[port];
++		if (!alt_port->altmode || alt_port->svid != USB_TYPEC_DP_SID || !alt_port->hpd_state)
++			continue;
++		dev_info(altmode->dev, "debugfs replug: port %d DP mode %u, HPD down\n",
++			 port, alt_port->mode);
++		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, connector_status_disconnected);
++		pmic_glink_altmode_safe(altmode, alt_port);
++		msleep(4000);
++		dev_info(altmode->dev, "debugfs replug: port %d re-applying orientation/mux/retimer, HPD up\n", port);
++		queue_work(system_freezable_wq, &alt_port->work);
++	}
++	return count;
++}
++
++static const struct file_operations pmic_glink_altmode_replug_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = pmic_glink_altmode_replug_write,
++	.llseek = noop_llseek,
++};
++
+ static void pmic_glink_altmode_pdr_notify(void *priv, int state)
+ {
+ 	struct pmic_glink_altmode *altmode = priv;
+@@ -697,6 +733,9 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
+ 
+ 	pmic_glink_client_register(altmode->client);
+ 
++	debugfs_create_file("replug", 0200, debugfs_create_dir("pmic_glink_altmode", NULL),
++			    altmode, &pmic_glink_altmode_replug_fops);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 6e0c5fb10..d6bfb1bb0 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1794,13 +1794,18 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
++	bool frame_ready;
++	unsigned long enumerated;
+ 
++	dev_info(dev, "audio-pm: resume begin clock_stop=%d ee=%u\n",
++		 !ctrl->clock_stop_not_supported, ctrl->ee);
+ 	if (ctrl->wake_irq > 0) {
+ 		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+ 			disable_irq_nosync(ctrl->wake_irq);
+ 	}
+ 
+-	clk_prepare_enable(ctrl->hclk);
++	ret = clk_prepare_enable(ctrl->hclk);
++	dev_info(dev, "audio-pm: hclk enable -> %d\n", ret);
+ 
+ 	if (ctrl->clock_stop_not_supported) {
+ 		reinit_completion(&ctrl->enumeration);
+@@ -1810,16 +1815,20 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 		qcom_swrm_init(ctrl);
+ 
+ 		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
++		frame_ready = swrm_wait_for_frame_gen_enabled(ctrl);
++		dev_info(dev, "audio-pm: frame ready=%d\n", frame_ready);
++		if (!frame_ready)
+ 			dev_err(ctrl->dev, "link failed to connect\n");
+ 
+ 		/* wait for hw enumeration to complete */
+-		wait_for_completion_timeout(&ctrl->enumeration,
++		enumerated = wait_for_completion_timeout(&ctrl->enumeration,
+ 					    msecs_to_jiffies(TIMEOUT_MS));
++		dev_info(dev, "audio-pm: enumeration wait remaining=%lu\n", enumerated);
+ 		qcom_swrm_get_device_status(ctrl);
+ 		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+ 	} else {
+-		reset_control_reset(ctrl->audio_cgcr);
++		ret = reset_control_reset(ctrl->audio_cgcr);
++		dev_info(dev, "audio-pm: audio reset -> %d\n", ret);
+ 
+ 		if (ctrl->version == SWRM_VERSION_1_7_0) {
+ 			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
+@@ -1847,14 +1856,18 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 				ctrl->intr_mask);
+ 
+ 		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
++		frame_ready = swrm_wait_for_frame_gen_enabled(ctrl);
++		dev_info(dev, "audio-pm: frame ready=%d\n", frame_ready);
++		if (!frame_ready)
+ 			dev_err(ctrl->dev, "link failed to connect\n");
+ 
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
++		dev_info(dev, "audio-pm: exit clock stop -> %d\n", ret);
+ 		if (ret < 0)
+ 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+ 	}
+ 
++	dev_info(dev, "audio-pm: resume end\n");
+ 	return 0;
+ }
+ 
+@@ -1863,6 +1876,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	dev_info(dev, "audio-pm: suspend begin\n");
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	if (!ctrl->clock_stop_not_supported) {
+ 		/* Mask bus clash interrupt */
+@@ -1875,12 +1889,14 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 				ctrl->intr_mask);
+ 		/* Prepare slaves for clock stop */
+ 		ret = sdw_bus_prep_clk_stop(&ctrl->bus);
++		dev_info(dev, "audio-pm: prepare clock stop -> %d\n", ret);
+ 		if (ret < 0 && ret != -ENODATA) {
+ 			dev_err(dev, "prepare clock stop failed %d", ret);
+ 			return ret;
+ 		}
+ 
+ 		ret = sdw_bus_clk_stop(&ctrl->bus);
++		dev_info(dev, "audio-pm: clock stop -> %d\n", ret);
+ 		if (ret < 0 && ret != -ENODATA) {
+ 			dev_err(dev, "bus clock stop failed %d", ret);
+ 			return ret;
+@@ -1896,6 +1912,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 			enable_irq(ctrl->wake_irq);
+ 	}
+ 
++	dev_info(dev, "audio-pm: suspend end\n");
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index ac68b4218..486e73b68 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -85,6 +85,9 @@ struct dwc3_qcom {
+ 	struct icc_path		*icc_path_apps;
+ 
+ 	enum usb_role		current_role;
++
++	struct phy		*usb3_phy;	/* set while USB3 waits for a DP-only switch */
++	struct delayed_work	mux_watch;
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -419,6 +422,60 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static struct platform_driver dwc3_qcom_driver;
++
++/*
++ * The Type-C mux state comes from the pmic_glink altmode worker, not from a
++ * driver bind, so nothing re-triggers deferred probing when it arrives: retry
++ * our unbound controllers ourselves while waiting for it.
++ */
++static void dwc3_qcom_retry_probe(struct work_struct *work)
++{
++	WARN_ON_ONCE(driver_attach(&dwc3_qcom_driver.driver));
++}
++static DECLARE_DELAYED_WORK(dwc3_qcom_retry_work, dwc3_qcom_retry_probe);
++
++struct dwc3_qcom_reprobe {
++	struct work_struct	work;
++	struct device		*dev;
++};
++
++static void dwc3_qcom_reprobe_work(struct work_struct *work)
++{
++	struct dwc3_qcom_reprobe *rp = container_of(work, struct dwc3_qcom_reprobe, work);
++
++	WARN_ON_ONCE(device_reprobe(rp->dev));
++	put_device(rp->dev);
++	kfree(rp);
++}
++
++/*
++ * The ADSP can report a DP sink as USB3 first and DP-only up to ~20 s later
++ * (PZ13 NanoKVM: USB3 chosen at ~23 s, DP pin C later). The PHY then powers
++ * the USB3 PCS and its pipe clock off under the running controller, and the
++ * port loses USB2 as well until the controller is re-probed with UTMI as pipe
++ * clock. Do that re-probe ourselves, from a work item outside our own remove().
++ */
++static void dwc3_qcom_mux_watch(struct work_struct *work)
++{
++	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, mux_watch.work);
++	struct dwc3_qcom_reprobe *rp;
++
++	/* ponytail: 1 s poll of the PHY's cached mode; a typec notifier if it ever matters */
++	if (phy_validate(qcom->usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) != -EBUSY) {
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++		return;
++	}
++
++	rp = kzalloc(sizeof(*rp), GFP_KERNEL);
++	if (!rp)
++		return;
++	dev_info(qcom->dev, "USB3 PHY taken by DP, re-probing with UTMI as pipe clock\n");
++	INIT_WORK(&rp->work, dwc3_qcom_reprobe_work);
++	rp->dev = get_device(qcom->dev);
++	queue_work(system_freezable_wq, &rp->work);
++}
++
+ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ {
+ 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+@@ -612,6 +669,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct dwc3_probe_data	probe_data = {};
+ 	struct device		*dev = &pdev->dev;
+ 	struct dwc3_qcom	*qcom;
++	struct phy		*usb3_phy = NULL;
+ 	struct resource		res;
+ 	struct resource		*r;
+ 	int			ret;
+@@ -624,6 +682,46 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 
+ 	qcom->dev = &pdev->dev;
+ 
++	/*
++	 * Disable pipe_clk requirement if specified. Used when dwc3
++	 * operates without SSPHY and only HS/FS/LS modes are supported.
++	 */
++	ignore_pipe_clk = device_property_read_bool(dev,
++				"qcom,select-utmi-as-pipe-clk");
++	if (!ignore_pipe_clk) {
++		/*
++		 * Same when the Type-C port's lanes are all owned by DP at probe
++		 * time: the combo PHY then has no USB3 PCS and no pipe clock, and
++		 * the core soft reset in dwc3_core_probe() (not re-entrant) would
++		 * time out. Errors are left to the core's own PHY lookup.
++		 *
++		 * Until the ADSP reports a definite mux state for the port, do not
++		 * guess (USB3 on a DP-only PHY loses the port, UTMI caps it at
++		 * high-speed for the session): stay unbound. An empty port is
++		 * never reported, so it probes when something is plugged in; an
++		 * occupied port is reported ~22-37 s after boot. Checked before
++		 * any reset or clock is touched, so the retries are cheap: every
++		 * 100 ms during boot, then every second.
++		 */
++		usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
++
++		ret = IS_ERR_OR_NULL(usb3_phy) ? 0 :
++		      phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL);
++		if (ret == -EPROBE_DEFER) {
++			bool booting = ktime_get_boottime_seconds() < 45;
++
++			schedule_delayed_work(&dwc3_qcom_retry_work,
++					      msecs_to_jiffies(booting ? 100 : 1000));
++			return dev_err_probe(dev, ret, booting ?
++					     "Type-C mux state of usb3-phy not yet known\n" :
++					     "no Type-C partner reported, waiting for a plug\n");
++		}
++		if (ret == -EBUSY) {
++			dev_info(dev, "USB3 PHY owned by DP, using UTMI as pipe clock, high-speed only\n");
++			ignore_pipe_clk = true;
++		}
++	}
++
+ 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
+ 	if (IS_ERR(qcom->resets)) {
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
+@@ -674,12 +772,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		goto clk_disable;
+ 	}
+ 
+-	/*
+-	 * Disable pipe_clk requirement if specified. Used when dwc3
+-	 * operates without SSPHY and only HS/FS/LS modes are supported.
+-	 */
+-	ignore_pipe_clk = device_property_read_bool(dev,
+-				"qcom,select-utmi-as-pipe-clk");
+ 	if (ignore_pipe_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+@@ -705,8 +797,37 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	probe_data.res = &res;
+ 	probe_data.ignore_clocks_and_resets = true;
+ 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
++	/*
++	 * Must precede dwc3_core_probe(): the core samples
++	 * device_may_wakeup(dwc->sysdev) into dwc->sys_wakeup (core.c) and
++	 * dwc3_host_init() only propagates wakeup to the xHCI platform device
++	 * when that flag is set. Enabling wakeup afterwards left
++	 * xhci-hcd.N.auto with wakeup=disabled on the ASUS ProArt PZ13, so
++	 * xhci_suspend() cleared every port wake bit and the pogo keyboard
++	 * (0b05:1b6e on usb_mp) could never wake the host from s2idle.
++	 */
++	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
++	device_init_wakeup(&pdev->dev, wakeup_source);
++
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
++		/*
++		 * phy_validate() said USB3 above, but the ADSP's first definite
++		 * report for a DP sink can be USB3_ONLY, with DP-only following
++		 * a few ms later: when that switch lands inside
++		 * dwc3_core_probe(), the PHY stops the pipe clock and the core
++		 * soft reset times out ("DWC3 controller soft reset failed",
++		 * PZ13 boot d1e9ad08 at 38.58 s). The PHY has latched DP-only
++		 * by now, so defer and retry: the next probe picks UTMI. Not
++		 * left to the deferred-probe machinery, which only retries on
++		 * an unrelated bind.
++		 */
++		if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++		    phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) == -EBUSY) {
++			dev_warn(dev, "USB3 PHY taken by DP during core init, retrying with UTMI\n");
++			schedule_delayed_work(&dwc3_qcom_retry_work, msecs_to_jiffies(100));
++			ret = -EPROBE_DEFER;
++		}
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+ 		goto clk_disable;
+ 	}
+@@ -715,8 +836,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto remove_core;
+ 
+-	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+-	device_init_wakeup(&pdev->dev, wakeup_source);
++	INIT_DELAYED_WORK(&qcom->mux_watch, dwc3_qcom_mux_watch);
++	if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++	    of_property_present(usb3_phy->dev.parent->of_node, "mode-switch")) {
++		qcom->usb3_phy = usb3_phy;
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++	}
+ 
+ 	qcom->is_suspended = false;
+ 
+@@ -735,6 +860,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct dwc3 *dwc = platform_get_drvdata(pdev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 
++	cancel_delayed_work_sync(&qcom->mux_watch);
+ 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 
+@@ -855,7 +981,18 @@ static struct platform_driver dwc3_qcom_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(dwc3_qcom_driver);
++static int __init dwc3_qcom_init(void)
++{
++	return platform_driver_register(&dwc3_qcom_driver);
++}
++module_init(dwc3_qcom_init);
++
++static void __exit dwc3_qcom_exit(void)
++{
++	platform_driver_unregister(&dwc3_qcom_driver);
++	cancel_delayed_work_sync(&dwc3_qcom_retry_work);
++}
++module_exit(dwc3_qcom_exit);
+ 
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("DesignWare DWC3 QCOM Glue Driver");
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index 5aab8ab9f..51e365da5 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -2383,6 +2383,7 @@ int ucsi_register(struct ucsi *ucsi)
+ 		UCSI_BCD_GET_MINOR(ucsi->version),
+ 		UCSI_BCD_GET_SUBMINOR(ucsi->version));
+ 
++	ucsi->work_count = 0;
+ 	queue_delayed_work(system_dfl_long_wq, &ucsi->work, 0);
+ 
+ 	ucsi_debugfs_register(ucsi);
+@@ -2408,6 +2409,7 @@ void ucsi_unregister(struct ucsi *ucsi)
+ 	ucsi_debugfs_unregister(ucsi);
+ 
+ 	/* Disable notifications */
++	ucsi->ntfy = 0;
+ 	ucsi->ops->async_control(ucsi, cmd);
+ 
+ 	if (!ucsi->connector)
+@@ -2420,6 +2422,7 @@ void ucsi_unregister(struct ucsi *ucsi)
+ 	}
+ 
+ 	kfree(ucsi->connector);
++	ucsi->connector = NULL;
+ }
+ EXPORT_SYMBOL_GPL(ucsi_unregister);
+ 
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 1db0c88d8..2319aa838 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -315,13 +315,18 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
+ 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
+ 	unsigned long flags;
+ 	bool pd_running;
++	int ret;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+ 	pd_running = ucsi->pd_running;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 
+ 	if (!ucsi->ucsi_registered && pd_running) {
+-		ucsi_register(ucsi->ucsi);
++		ret = ucsi_register(ucsi->ucsi);
++		if (ret) {
++			dev_err(ucsi->dev, "failed to register UCSI: %d\n", ret);
++			return;
++		}
+ 		ucsi->ucsi_registered = true;
+ 	} else if (ucsi->ucsi_registered && !pd_running) {
+ 		ucsi_unregister(ucsi->ucsi);
+diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
+index 7cddf1027..a2ef52f42 100644
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -22,6 +22,7 @@ struct pmic_glink_hdr {
+ };
+ 
+ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len);
++int pmic_glink_send_raw(void *data, size_t len);
+ 
+ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ 						       unsigned int id,
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+index a367c94bf..e9a6ec4a4 100644
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -1543,6 +1543,8 @@ static int wsa884x_update_status(struct sdw_slave *slave,
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(&slave->dev);
+ 	int ret;
+ 
++	dev_info(&slave->dev, "audio-pm: slave status=%d hw_init=%d\n",
++		 status, wsa884x->hw_init);
+ 	if (status == SDW_SLAVE_UNATTACHED) {
+ 		wsa884x->hw_init = false;
+ 		regcache_cache_only(wsa884x->regmap, true);
+@@ -1555,6 +1557,7 @@ static int wsa884x_update_status(struct sdw_slave *slave,
+ 
+ 	regcache_cache_only(wsa884x->regmap, false);
+ 	ret = regcache_sync(wsa884x->regmap);
++	dev_info(&slave->dev, "audio-pm: attach cache sync -> %d\n", ret);
+ 	if (ret < 0) {
+ 		dev_err(&slave->dev, "Cannot sync regmap cache\n");
+ 		return ret;
+@@ -2136,6 +2139,7 @@ static int wsa884x_runtime_suspend(struct device *dev)
+ {
+ 	struct regmap *regmap = dev_get_regmap(dev, NULL);
+ 
++	dev_info(dev, "audio-pm: cache-only suspend\n");
+ 	regcache_cache_only(regmap, true);
+ 	regcache_mark_dirty(regmap);
+ 
+@@ -2147,8 +2151,10 @@ static int wsa884x_runtime_resume(struct device *dev)
+ 	struct regmap *regmap = dev_get_regmap(dev, NULL);
+ 	int ret;
+ 
++	dev_info(dev, "audio-pm: cache resume begin\n");
+ 	regcache_cache_only(regmap, false);
+ 	ret = regcache_sync(regmap);
++	dev_info(dev, "audio-pm: resume cache sync -> %d\n", ret);
+ 	if (ret) {
+ 		regcache_cache_only(regmap, true);
+ 		regcache_mark_dirty(regmap);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index d2dc5d37b..10146bc0e 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -308,6 +308,17 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_apm_cmd_pkt);
+ 
+ void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels)
+ {
++	/*
++	 * Clear the whole map: audioreach_codec_dma_set_media_format() turns
++	 * every non-zero entry into a bit of PARAM_ID_CODEC_DMA_INTF_CFG
++	 * active_channels_mask, so entries left over from an earlier stream
++	 * with more channels (e.g. a 4-channel probe by PipeWire followed by a
++	 * 2-channel capture) produced mask 0xf with num_channels 2 and the
++	 * ADSP failed APM_CMD_GRAPH_START with AR_EFAILED on the ASUS ProArt
++	 * PZ13 (VA_CODEC_DMA_TX_0 and WSA_CODEC_DMA_RX_0; see live-telemetry/apm).
++	 */
++	memset(ch_map, 0, AR_PCM_MAX_NUM_CHANNEL);
++
+ 	if (num_channels == 1) {
+ 		ch_map[0] =  PCM_CHANNEL_FL;
+ 	} else if (num_channels == 2) {
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+index 83f2711bc..8e0e6e6f3 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -99,6 +99,8 @@ static int q6dma_set_channel_map(struct snd_soc_dai *dai,
+ 				tx_num);
+ 			return -EINVAL;
+ 		}
++		/* drop stale entries beyond tx_num, they become INTF_CFG mask bits */
++		memset(cfg->channel_map, 0, sizeof(cfg->channel_map));
+ 		for (i = 0; i < tx_num; i++)
+ 			cfg->channel_map[i] = tx_ch_mask[i];
+ 
+@@ -123,6 +125,7 @@ static int q6dma_set_channel_map(struct snd_soc_dai *dai,
+ 				rx_num);
+ 			return -EINVAL;
+ 		}
++		memset(cfg->channel_map, 0, sizeof(cfg->channel_map));
+ 		for (i = 0; i < rx_num; i++)
+ 			cfg->channel_map[i] = rx_ch_mask[i];
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index ea6680925..3da5a8d59 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -889,7 +889,7 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	g_apm = apm;
+ 
+-	q6apm_get_apm_state(apm);
++	/* PRM checks readiness after APR installs our callback on probe return. */
+ 
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+diff --git a/drivers/soc/qcom/qcom_adsp_sleep.c b/drivers/soc/qcom/qcom_adsp_sleep.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/qcom/qcom_adsp_sleep.c
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * qcom_adsp_sleep - probe the ADSP's "APPS is entering low power" interfaces.
++ *
++ * Windows quiets the ADSP before Modern Standby (qcpep8380 AOSS QMP messages,
++ * qcpmicglink's \Callback\QcModernStandby fan-out); Linux sends neither, and the
++ * ADSP keeps a ~95 Hz non-island tick that blocks AOSS CX/DDR collapse.
++ * This driver binds the ADSP GLink ports nobody else uses (sleepmon, power
++ * limits), logs whatever they receive, and sends arbitrary payloads on them,
++ * on the PMIC router (pmic_glink) or to the AOSS (QMP), either right away or
++ * from suspend preparation / early resume callbacks.
++ *
++ * debugfs /sys/kernel/debug/adsp_sleep/:
++ *   send     "<chan> <payload>", executed now
++ *   qmp      "<string>", same as "qmp <string>" in send
++ *   suspend  lines of "<chan> <payload>" (< ADSP_SLEEP_SCRIPT bytes), run at PM_SUSPEND_PREPARE;
++ *            default: the PWR_LMTS ModernStandbyState entry notification
++ *   resume   same, run at resume_early (POST fallback); default: exit notification
++ * chan: sleepmon | pwrlmts | pmic (payload = hex bytes, spaces ignored, pmic
++ * payload includes the pmic_glink header) | qmp (payload = text) | msleep <ms>.
++ * Lines starting with '#' are ignored.
++ *
++ * shortcut: retain the diagnostic scripts until power-state investigation ends.
++ */
++#include <linux/ctype.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/hex.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/rpmsg.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/pmic_glink.h>
++#include <linux/soc/qcom/qcom_aoss.h>
++#include <linux/string.h>
++#include <linux/suspend.h>
++#include <linux/uaccess.h>
++
++#define ADSP_SLEEP_MAX		512	/* bytes per binary payload */
++#define ADSP_SLEEP_SCRIPT	2048	/* bytes per suspend/resume script */
++
++enum { CH_SLEEPMON, CH_PWRLMTS, CH_NUM };
++
++static const char * const ch_names[CH_NUM] = { "sleepmon", "pwrlmts" };
++
++static struct {
++	struct mutex lock;		/* protects everything below */
++	struct rpmsg_endpoint *ept[CH_NUM];
++	struct qmp *qmp;
++	char script[2][ADSP_SLEEP_SCRIPT];	/* 0 = suspend, 1 = resume */
++	struct dentry *dir;
++	bool exit_pending;
++} as = {
++	.lock = __MUTEX_INITIALIZER(as.lock),
++	/*
++	 * Default: what the Windows PEP (qcpep8380.sys) sends on ModernStandbyState
++	 * entry/exit, {le32 size = 24, msg_type = 1 (notification), id = 1
++	 * (MODERN_STANDBY_STATE), ms_state, le64 0}. The ADSP's power-limits driver
++	 * then stops/restarts its periodic PLD timer (~95 wakeups/s).
++	 */
++	.script = {
++		"pwrlmts 18000000 01000000 01000000 01000000 0000000000000000\n",
++		"pwrlmts 18000000 01000000 01000000 00000000 0000000000000000\n",
++	},
++};
++
++static int adsp_sleep_exec(char *line)
++{
++	char *chan = strsep(&line, " \t");
++	u8 *buf;
++	int i, len, ret;
++
++	if (!chan || !*chan || *chan == '#')
++		return 0;
++	line = line ? strim(line) : "";
++
++	if (!strcmp(chan, "msleep")) {	/* pause between messages of a script */
++		unsigned int ms;
++
++		if (kstrtouint(line, 0, &ms) || ms > 2000)
++			return -EINVAL;
++		msleep(ms);
++		return 0;
++	}
++
++	if (!strcmp(chan, "qmp")) {
++		if (IS_ERR_OR_NULL(as.qmp))
++			return -ENODEV;
++		if (strlen(line) >= 64)		/* QMP_MSG_LEN in qcom_aoss.c */
++			return -E2BIG;
++		ret = qmp_send(as.qmp, "%s", line);
++		pr_info("adsp_sleep: qmp \"%s\" -> %d\n", line, ret);
++		return ret;
++	}
++
++	/* hex payload, whitespace ignored */
++	buf = kzalloc(ADSP_SLEEP_MAX, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	for (len = 0; *line; line++) {
++		if (isspace(*line))
++			continue;
++		if (len == ADSP_SLEEP_MAX || !line[1] || hex2bin(&buf[len], line, 1)) {
++			ret = -EINVAL;
++			goto out;
++		}
++		len++;
++		line++;
++	}
++
++	ret = -EINVAL;
++	if (!strcmp(chan, "pmic")) {
++		ret = len >= sizeof(struct pmic_glink_hdr) ? pmic_glink_send_raw(buf, len) : -EINVAL;
++	} else {
++		for (i = 0; i < CH_NUM; i++) {
++			if (strcmp(chan, ch_names[i]))
++				continue;
++			ret = as.ept[i] ? rpmsg_send(as.ept[i], buf, len) : -ENOTCONN;
++			break;
++		}
++	}
++	pr_info("adsp_sleep: %s tx %d bytes -> %d: %*ph\n", chan, len, ret, min(len, 64), buf);
++out:
++	kfree(buf);
++	return ret;
++}
++
++static int adsp_sleep_run_locked(int which)
++{
++	char *copy, *p, *line;
++	int ret = 0;
++
++	lockdep_assert_held(&as.lock);
++	copy = kstrdup(as.script[which], GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	p = copy;
++	while (!ret && (line = strsep(&p, "\n")))
++		ret = adsp_sleep_exec(line);
++	kfree(copy);
++	return ret;
++}
++
++static int adsp_sleep_restore(const char *phase)
++{
++	int ret = 0;
++
++	mutex_lock(&as.lock);
++	if (as.exit_pending) {
++		pr_info("adsp_sleep: %s exit begin\n", phase);
++		ret = adsp_sleep_run_locked(1);
++		if (!ret)
++			as.exit_pending = false;
++		pr_info("adsp_sleep: %s exit -> %d\n", phase, ret);
++	}
++	mutex_unlock(&as.lock);
++	return ret;
++}
++
++static int adsp_sleep_pm(struct notifier_block *nb, unsigned long event, void *unused)
++{
++	int ret;
++
++	if (event == PM_POST_SUSPEND) {
++		adsp_sleep_restore("post_suspend");
++		return NOTIFY_DONE;
++	}
++	if (event != PM_SUSPEND_PREPARE)
++		return NOTIFY_DONE;
++
++	pr_info("adsp_sleep: prepare entry begin\n");
++	mutex_lock(&as.lock);
++	if (!as.ept[CH_SLEEPMON] || !as.ept[CH_PWRLMTS]) {
++		ret = -ENOTCONN;
++	} else {
++		/* A failed send may still have partially executed the script. */
++		as.exit_pending = true;
++		ret = adsp_sleep_run_locked(0);
++	}
++	mutex_unlock(&as.lock);
++	pr_info("adsp_sleep: prepare entry -> %d\n", ret);
++	/* Robust notifier rollback excludes the callback that failed. */
++	if (ret)
++		adsp_sleep_restore("prepare_rollback");
++	return notifier_from_errno(ret);
++}
++
++static struct notifier_block adsp_sleep_nb = { .notifier_call = adsp_sleep_pm };
++
++static int adsp_sleep_resume_early(struct device *dev)
++{
++	struct rpmsg_device *rpdev = container_of(dev, struct rpmsg_device, dev);
++
++	if (rpdev->id.driver_data != CH_PWRLMTS)
++		return 0;
++
++	/* GLink needs interrupts; use early resume, not the noirq phase. */
++	return adsp_sleep_restore("resume_early");
++}
++
++static const struct dev_pm_ops adsp_sleep_pm_ops = {
++	.resume_early = adsp_sleep_resume_early,
++};
++
++/* send / qmp: private_data is the channel prefix ("" or "qmp ") */
++static ssize_t adsp_sleep_send_write(struct file *file, const char __user *ubuf,
++				     size_t count, loff_t *ppos)
++{
++	char *kbuf, *p, *line;
++	int ret = 0;
++
++	if (count >= ADSP_SLEEP_SCRIPT)
++		return -E2BIG;
++	kbuf = kzalloc(ADSP_SLEEP_SCRIPT + 8, GFP_KERNEL);
++	if (!kbuf)
++		return -ENOMEM;
++	p = kbuf + strscpy(kbuf, file->private_data, 8);
++	if (copy_from_user(p, ubuf, count)) {
++		kfree(kbuf);
++		return -EFAULT;
++	}
++
++	mutex_lock(&as.lock);
++	p = kbuf;
++	while (!ret && (line = strsep(&p, "\n")))
++		ret = adsp_sleep_exec(line);
++	mutex_unlock(&as.lock);
++	kfree(kbuf);
++	return ret ? ret : count;
++}
++
++/* suspend / resume: private_data is the script buffer; a write at offset 0 replaces it */
++static ssize_t adsp_sleep_script_write(struct file *file, const char __user *ubuf,
++				       size_t count, loff_t *ppos)
++{
++	char *script = file->private_data;
++	ssize_t ret = count;
++
++	if (*ppos < 0 || *ppos + count >= ADSP_SLEEP_SCRIPT)
++		return -E2BIG;
++
++	mutex_lock(&as.lock);
++	if (copy_from_user(script + *ppos, ubuf, count))
++		ret = -EFAULT;
++	else
++		*ppos += count;
++	script[*ppos] = '\0';
++	mutex_unlock(&as.lock);
++	return ret;
++}
++
++static ssize_t adsp_sleep_script_read(struct file *file, char __user *ubuf, size_t count,
++				      loff_t *ppos)
++{
++	char *s = file->private_data;
++
++	return simple_read_from_buffer(ubuf, count, ppos, s, strnlen(s, ADSP_SLEEP_SCRIPT));
++}
++
++static const struct file_operations adsp_sleep_send_fops = {
++	.open = simple_open,
++	.write = adsp_sleep_send_write,
++};
++
++static const struct file_operations adsp_sleep_script_fops = {
++	.open = simple_open,
++	.write = adsp_sleep_script_write,
++	.read = adsp_sleep_script_read,
++};
++
++static int adsp_sleep_cb(struct rpmsg_device *rpdev, void *data, int len, void *priv, u32 src)
++{
++	/* one ratelimited line: the boot console is slow and this runs in atomic context */
++	dev_info_ratelimited(&rpdev->dev, "rx %d bytes: %*ph\n", len, min(len, 64), data);
++	return 0;
++}
++
++static int adsp_sleep_probe(struct rpmsg_device *rpdev)
++{
++	int ch = rpdev->id.driver_data;
++	struct device *dev;
++
++	mutex_lock(&as.lock);
++	as.ept[ch] = rpdev->ept;
++	/* the remoteproc node (glink-edge's parent) carries qcom,qmp */
++	for (dev = &rpdev->dev; dev && IS_ERR_OR_NULL(as.qmp); dev = dev->parent) {
++		if (dev->of_node && of_property_present(dev->of_node, "qcom,qmp")) {
++			as.qmp = qmp_get(dev);
++			if (IS_ERR(as.qmp))
++				dev_warn(&rpdev->dev, "no AOSS QMP (%ld)\n", PTR_ERR(as.qmp));
++			break;
++		}
++	}
++	mutex_unlock(&as.lock);
++	dev_info(&rpdev->dev, "bound %s channel %s\n", ch_names[ch], rpdev->id.name);
++	return 0;
++}
++
++static void adsp_sleep_remove(struct rpmsg_device *rpdev)
++{
++	mutex_lock(&as.lock);
++	as.ept[rpdev->id.driver_data] = NULL;
++	mutex_unlock(&as.lock);
++}
++
++static const struct rpmsg_device_id adsp_sleep_id[] = {
++	{ .name = "sleepmonglink-apps-adsp", .driver_data = CH_SLEEPMON },
++	{ .name = "APPS_ADSP_PWR_LMTS_GLINK_PORT", .driver_data = CH_PWRLMTS },
++	{}
++};
++MODULE_DEVICE_TABLE(rpmsg, adsp_sleep_id);
++
++static struct rpmsg_driver adsp_sleep_driver = {
++	.probe = adsp_sleep_probe,
++	.remove = adsp_sleep_remove,
++	.callback = adsp_sleep_cb,
++	.id_table = adsp_sleep_id,
++	.drv.name = "qcom_adsp_sleep",
++	.drv.pm = pm_sleep_ptr(&adsp_sleep_pm_ops),
++};
++
++static int __init adsp_sleep_init(void)
++{
++	int ret = register_rpmsg_driver(&adsp_sleep_driver);
++
++	if (ret)
++		return ret;
++	as.dir = debugfs_create_dir("adsp_sleep", NULL);
++	debugfs_create_file("send", 0200, as.dir, (void *)"", &adsp_sleep_send_fops);
++	debugfs_create_file("qmp", 0200, as.dir, (void *)"qmp ", &adsp_sleep_send_fops);
++	debugfs_create_file("suspend", 0600, as.dir, as.script[0], &adsp_sleep_script_fops);
++	debugfs_create_file("resume", 0600, as.dir, as.script[1], &adsp_sleep_script_fops);
++	return register_pm_notifier(&adsp_sleep_nb);
++}
++module_init(adsp_sleep_init);
++
++static void __exit adsp_sleep_exit(void)
++{
++	unregister_pm_notifier(&adsp_sleep_nb);
++	debugfs_remove_recursive(as.dir);
++	unregister_rpmsg_driver(&adsp_sleep_driver);
++	if (!IS_ERR_OR_NULL(as.qmp))
++		qmp_put(as.qmp);
++}
++module_exit(adsp_sleep_exit);
++
++MODULE_DESCRIPTION("Qualcomm ADSP sleep-notification probe (GLink/PMIC GLink/AOSS QMP)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/qcom/qcom_smp2p_sleepstate.c b/drivers/soc/qcom/qcom_smp2p_sleepstate.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/qcom/qcom_smp2p_sleepstate.c
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * qcom_smp2p_sleepstate - tell remote subsystems (ADSP, its sensors
++ * execution environment) when the application processor suspends.
++ *
++ * The ADSP firmware (qcadsp8380.mbn) registers inbound SMP2P entries named
++ * "sleepstate" and "sleepstate_see". Qualcomm's downstream kernel drives
++ * them from a PM notifier: a bit (PROC_AWAKE_ID = 12) is set while the APPS
++ * is awake and cleared across suspend, so the DSP can drop its host-facing
++ * activity and let the AOSS collapse CX. Windows does the same through its
++ * subsystem driver (\Callback\QcModernStandby -> SMP2P, "WAIT_FOR_LPM_ACK").
++ *
++ * ponytail: polarity and bit are module parameters so the first boot can
++ * test both conventions without a rebuild.
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/smem_state.h>
++#include <linux/suspend.h>
++
++static unsigned int awake_bit = 12;
++module_param(awake_bit, uint, 0644);
++MODULE_PARM_DESC(awake_bit, "SMP2P bit meaning 'APPS awake' (downstream: 12)");
++
++static bool awake_high = true;
++module_param(awake_high, bool, 0644);
++MODULE_PARM_DESC(awake_high, "bit set while awake (true, downstream) or while asleep (false)");
++
++struct sleepstate {
++	struct device *dev;
++	struct qcom_smem_state *state[2];
++	unsigned int bit[2];
++	int nstates;
++	struct notifier_block nb;
++};
++
++static void sleepstate_set(struct sleepstate *ss, bool awake)
++{
++	u32 mask, val;
++	int i;
++
++	for (i = 0; i < ss->nstates; i++) {
++		mask = BIT(ss->bit[i] ? ss->bit[i] : awake_bit);
++		val = (awake == awake_high) ? mask : 0;
++		qcom_smem_state_update_bits(ss->state[i], mask, val);
++	}
++	dev_info(ss->dev, "APPS %s: %d entries, mask bit %u, value %s\n",
++		 awake ? "awake" : "suspending", ss->nstates,
++		 ss->bit[0] ? ss->bit[0] : awake_bit,
++		 (awake == awake_high) ? "set" : "clear");
++}
++
++static int sleepstate_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
++{
++	struct sleepstate *ss = container_of(nb, struct sleepstate, nb);
++
++	if (event == PM_SUSPEND_PREPARE)
++		sleepstate_set(ss, false);
++	else if (event == PM_POST_SUSPEND)
++		sleepstate_set(ss, true);
++	return NOTIFY_DONE;
++}
++
++static int sleepstate_probe(struct platform_device *pdev)
++{
++	struct sleepstate *ss;
++	static const char * const names[] = { "sleepstate", "sleepstate_see" };
++	int i;
++
++	ss = devm_kzalloc(&pdev->dev, sizeof(*ss), GFP_KERNEL);
++	if (!ss)
++		return -ENOMEM;
++	ss->dev = &pdev->dev;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		struct qcom_smem_state *st;
++
++		st = devm_qcom_smem_state_get(&pdev->dev, names[i], &ss->bit[ss->nstates]);
++		if (IS_ERR(st)) {
++			if (PTR_ERR(st) == -EPROBE_DEFER)
++				return -EPROBE_DEFER;
++			dev_info(&pdev->dev, "no %s smem-state (%ld)\n", names[i], PTR_ERR(st));
++			continue;
++		}
++		ss->state[ss->nstates++] = st;
++	}
++	if (!ss->nstates)
++		return -ENODEV;
++
++	sleepstate_set(ss, true);
++	ss->nb.notifier_call = sleepstate_pm_event;
++	platform_set_drvdata(pdev, ss);
++	return register_pm_notifier(&ss->nb);
++}
++
++static void sleepstate_remove(struct platform_device *pdev)
++{
++	struct sleepstate *ss = platform_get_drvdata(pdev);
++
++	unregister_pm_notifier(&ss->nb);
++}
++
++static const struct of_device_id sleepstate_of_match[] = {
++	{ .compatible = "qcom,smp2p-sleepstate" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, sleepstate_of_match);
++
++static struct platform_driver sleepstate_driver = {
++	.probe = sleepstate_probe,
++	.remove = sleepstate_remove,
++	.driver = {
++		.name = "qcom_smp2p_sleepstate",
++		.of_match_table = sleepstate_of_match,
++	},
++};
++module_platform_driver(sleepstate_driver);
++
++MODULE_DESCRIPTION("Qualcomm SMP2P sleep-state notifier");
++MODULE_LICENSE("GPL");

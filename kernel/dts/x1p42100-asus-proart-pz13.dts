@@ -1,0 +1,2241 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA) - Snapdragon X Plus X1P-42-100 "Purwa"
+ *
+ * Generated from this machine's ACPI DSDT (dsdt.dsl line numbers cited inline), the Windows PEP0 power
+ * tables and PnP tree, with the Zenbook A14 / Vivobook S15 / Surface Pro 12" as structural references.
+ * Every hardware number carries a dsdt.dsl:LINE citation; sibling carry-overs are marked ASSUMED.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/gpio-keys.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+#include "purwa.dtsi"
+#include "hamoa-pmics.dtsi"
+
+/* Purwa boards have no PMIC at SID 6 (as x1p42100-asus-zenbook-a14.dtsi) */
+/delete-node/ &pmc8380_6;
+/delete-node/ &pmc8380_6_thermal;
+/delete-node/ &pmc8380_6_die_temp;
+
+/ {
+	model = "ASUS ProArt PZ13 (HT5306QA)";
+	compatible = "asus,proart-pz13", "qcom,x1p42100";
+	chassis-type = "tablet";
+
+	aliases {
+		serial0 = &uart21;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		/* Bring-up aid: pstore/ramoops console buffer that survives a warm reset (no ACPI/DSDT equivalent).
+		 * 0xb0000000 lies inside the free early memory range 0xa7f0d000-0xc3066fff reported by the firmware. */
+		/* Default CMA is 32 MiB (CONFIG_CMA_SIZE_MBYTES); first boot exhausted it ("10 free of 8192 total
+		 * pages", iteration 5). ath12k/MHI and the remoteprocs need large coherent buffers. */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x0 0x20000000>;
+			alignment = <0x0 0x400000>;
+			linux,cma-default;
+		};
+
+		ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb0000000 0x0 0x100000>;
+			record-size = <0x8000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x8000>;
+			ecc-size = <16>;
+		};
+	};
+};
+
+&tlmm {
+	/*
+	 * TrustZone-protected pins: reading them from EL1 (which the gpiochip registration does for every
+	 * line) resets the SoC silently. 44-47 = SPI11/QSPI TPM (dsdt.dsl:40819-40842 \_SB.SP11 "QUP_1_SE_2,QSPI").
+	 * 34-35, 65 (EC reset), 90 and 238 (UFS reset) are ASSUMED from x1-asus-zenbook-a14.dtsi:1297 and
+	 * x1-asus-vivobook-s15.dtsi:1061; none of them is used by any node in this tree.
+	 */
+	gpio-reserved-ranges = <34 2>, <44 4>, <65 1>, <90 1>, <238 1>;
+};
+
+
+/* ======================= 01-pmic.dtsi ======================= */
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA) - worker 1: RPMh + fixed regulators and their enable pins.
+ *
+ * Rail voltages: \_SB.PEP0 "PMICVREGVOTE" packages (pep/_SB_*.txt). Every voted rail has
+ * a single voltage that matches x1-asus-zenbook-a14.dtsi, so min/max are kept as there.
+ * Mode 0x07 in every vote -> RPMH_REGULATOR_MODE_HPM. Unvoted rails are ASSUMED.
+ * TLMMGPIO tuple = {pin, level, func, dir(1=out), pull(0 none/3 up), drive(n -> 2*(n+1) mA)}.
+ * PM01 GPIO pins: 208 + n = pm8550 GPIO(n+1) (pm8550 vol-up GPIO6 = BTNS pin 213, dsdt.dsl:58732).
+ *
+ * Board .dts must /delete-node/ &pmc8380_6, &pmc8380_6_thermal (like Purwa siblings); NB
+ * \_SB.PMIC.PMCF lists SID 6 at dsdt.dsl:542 - TODO(bringup): confirm pmc8380_6 is really absent.
+ */
+
+
+/ {
+	/* eDP panel 3.3V: pep/_SB_GPU0.txt -> dsdt.dsl:5294 TLMMGPIO {70, 1(high), gpio, out, pull-up, 16mA} */
+	vreg_edp_3p3: regulator-edp-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_EDP_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 70 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&edp_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:314 (pm8550ve_8 GPIO6), no PZ13 ground truth */
+	vreg_misc_3p3: regulator-misc-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_MISC_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pm8550ve_8_gpios 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&misc_3p3_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/* NVMe 3.3V: pep/_SB_PCI6.txt -> dsdt.dsl:31970 TLMMGPIO {18, 1(high) on, out, no pull, 2mA}, dsdt.dsl:32598 {18, 0} off */
+	vreg_nvme: regulator-nvme {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_NVME_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&nvme_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/*
+	 * Type-C retimers: \_SB.UCS0 _CRS GpioIo list per port is {orient, x, x, x, reset, 3p3, 1p15, 1p8}
+	 * (port1 = TLMM 176/186/188/175 is identical to zenbook-a14 rtmr1, which fixes the order).
+	 * Polarity is not encoded in GpioIo: active-high ASSUMED from x1-asus-zenbook-a14.dtsi:347-441.
+	 */
+	/* dsdt.dsl:56433 \_SB.UCS0 GpioIo PM01 pin 417 (port0 1p15) = pmc8380_5 GPIO8 per a14; PM01 base unverified */
+	vreg_rtmr0_1p15: regulator-rtmr0-1p15 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR0_1P15";
+		regulator-min-microvolt = <1150000>;
+		regulator-max-microvolt = <1150000>;
+		gpio = <&pmc8380_5_gpios 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb0_pwr_1p15_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* dsdt.dsl:56437 \_SB.UCS0 GpioIo PM01 pin 535 (port0 1p8) = pm8550ve_9 GPIO8 per a14; PM01 base unverified */
+	vreg_rtmr0_1p8: regulator-rtmr0-1p8 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR0_1P8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pm8550ve_9_gpios 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb0_1p8_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* dsdt.dsl:56428 \_SB.UCS0 GpioIo PM01 pin 218 (port0 3p3) = pm8550 GPIO11 */
+	vreg_rtmr0_3p3: regulator-rtmr0-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR0_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pm8550_gpios 11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb0_3p3_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* dsdt.dsl:56469 \_SB.UCS0 GpioIo TLMM 188 (port1 1p15) */
+	vreg_rtmr1_1p15: regulator-rtmr1-1p15 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR1_1P15";
+		regulator-min-microvolt = <1150000>;
+		regulator-max-microvolt = <1150000>;
+		gpio = <&tlmm 188 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb1_pwr_1p15_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* dsdt.dsl:56473 \_SB.UCS0 GpioIo TLMM 175 (port1 1p8) */
+	vreg_rtmr1_1p8: regulator-rtmr1-1p8 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR1_1P8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 175 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb1_pwr_1p8_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* dsdt.dsl:56464 \_SB.UCS0 GpioIo TLMM 186 (port1 3p3) */
+	vreg_rtmr1_3p3: regulator-rtmr1-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_RTMR1_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 186 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&usb1_pwr_3p3_reg_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:443, no PZ13 ground truth (battery-backed system rail) */
+	vreg_vph_pwr: regulator-vph-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:454, no PZ13 ground truth */
+	vreg_wcn_0p95: regulator-wcn-0p95 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_WCN_0P95";
+		regulator-min-microvolt = <950000>;
+		regulator-max-microvolt = <950000>;
+		vin-supply = <&vreg_wcn_3p3>;
+	};
+
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:464, no PZ13 ground truth */
+	vreg_wcn_1p9: regulator-wcn-1p9 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_WCN_1P9";
+		regulator-min-microvolt = <1900000>;
+		regulator-max-microvolt = <1900000>;
+		vin-supply = <&vreg_wcn_3p3>;
+	};
+
+	/*
+	 * ASSUMED: from x1-asus-zenbook-a14.dtsi:474 (TLMM 214), no PZ13 ground truth: pep/_SB_PCI4*.txt
+	 * only has CLKREQ 147; GPIO 214 is not referenced anywhere in dsdt.dsl.
+	 */
+	vreg_wcn_3p3: regulator-wcn-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_WCN_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 214 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&wcn_sw_en>;
+		pinctrl-names = "default";
+		regulator-boot-on;
+	};
+};
+
+&apps_rsc {
+	/* Supply wiring (vdd-*-supply) ASSUMED: from x1-asus-zenbook-a14.dtsi:492-790, not in ACPI */
+	regulators-0 {
+		compatible = "qcom,pm8550-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		vdd-bob1-supply = <&vreg_vph_pwr>;
+		vdd-bob2-supply = <&vreg_vph_pwr>;
+		vdd-l1-l4-l10-supply = <&vreg_s4c_1p8>;
+		vdd-l2-l13-l14-supply = <&vreg_bob1>;
+		vdd-l5-l16-supply = <&vreg_bob1>;
+		vdd-l6-l7-supply = <&vreg_bob2>;
+		vdd-l8-l9-supply = <&vreg_bob1>;
+		vdd-l12-supply = <&vreg_s5j_1p2>;
+		vdd-l15-supply = <&vreg_s4c_1p8>;
+		vdd-l17-supply = <&vreg_bob2>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:507, no PZ13 ground truth */
+		vreg_bob1: bob1 {
+			regulator-name = "vreg_bob1";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:514, no PZ13 ground truth */
+		vreg_bob2: bob2 {
+			regulator-name = "vreg_bob2";
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:521, no PZ13 ground truth */
+		vreg_l1b_1p8: ldo1 {
+			regulator-name = "vreg_l1b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6123 LDO2_B 3072000 (also UBF0.PRT0, URS0) */
+		vreg_l2b_3p0: ldo2 {
+			regulator-name = "vreg_l2b_3p0";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_USB3.txt -> dsdt.dsl:20152 LDO4_B 1800000 (also USB4) */
+		vreg_l4b_1p8: ldo4 {
+			regulator-name = "vreg_l4b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:433, no PZ13 ground truth */
+		vreg_l5b_3p0: ldo5 {
+			regulator-name = "vreg_l5b_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_SDC2.txt -> dsdt.dsl:28257 LDO6_B 1800000, dsdt.dsl:28215 LDO6_B 2960000 */
+		vreg_l6b_1p8: ldo6 {
+			regulator-name = "vreg_l6b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:447 (always-on dropped), no PZ13 ground truth */
+		vreg_l7b_2p8: ldo7 {
+			regulator-name = "vreg_l7b_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:10527 LDO8_B 3072000 (also UBF0.PRT2, URS2) */
+		vreg_l8b_3p0: ldo8 {
+			regulator-name = "vreg_l8b_3p0";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_SDC2.txt -> dsdt.dsl:28201 LDO9_B 2960000 */
+		vreg_l9b_2p9: ldo9 {
+			regulator-name = "vreg_l9b_2p9";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_SAR1.txt -> dsdt.dsl:40092 LDO10_B 1800000 (also SAR2) */
+		vreg_l10b_1p8: ldo10 {
+			regulator-name = "vreg_l10b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_SDC2.txt -> dsdt.dsl:28229 LDO12_B 1200000; always-on ASSUMED: x1-asus-zenbook-a14.dtsi:570 */
+		vreg_l12b_1p2: ldo12 {
+			regulator-name = "vreg_l12b_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		/* pep/_SB_USB3.txt -> dsdt.dsl:20194 LDO13_B 3072000 (also USB4) */
+		vreg_l13b_3p0: ldo13 {
+			regulator-name = "vreg_l13b_3p0";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:8293 LDO14_B 3072000 (also UBF0.PRT1, URS1) */
+		vreg_l14b_3p0: ldo14 {
+			regulator-name = "vreg_l14b_3p0";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6139 LDO15_B 1800000, never voted off; always-on as x1-asus-zenbook-a14.dtsi:592 */
+		vreg_l15b_1p8: ldo15 {
+			regulator-name = "vreg_l15b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:504, no PZ13 ground truth */
+		vreg_l16b_2p9: ldo16 {
+			regulator-name = "vreg_l16b_2p9";
+			regulator-min-microvolt = <2900000>;
+			regulator-max-microvolt = <2912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_UFS0.txt -> dsdt.dsl:26902 LDO17_B 2504000 */
+		vreg_l17b_2p5: ldo17 {
+			regulator-name = "vreg_l17b_2p5";
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <2504000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8550ve-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-l1-supply = <&vreg_s5j_1p2>;
+		vdd-l2-supply = <&vreg_s1f_0p7>;
+		vdd-l3-supply = <&vreg_s1f_0p7>;
+		vdd-s4-supply = <&vreg_vph_pwr>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:617, no PZ13 ground truth */
+		vreg_s4c_1p8: smps4 {
+			regulator-name = "vreg_s4c_1p8";
+			regulator-min-microvolt = <1856000>;
+			regulator-max-microvolt = <2000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6548 LDO1_C 1200000 (also UBF0.PRT1/2, URS1/2) */
+		vreg_l1c_1p2: ldo1 {
+			regulator-name = "vreg_l1c_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6596 LDO2_C 880000 (also UBF0.PRT1/2, URS1/2) */
+		vreg_l2c_0p8: ldo2 {
+			regulator-name = "vreg_l2c_0p8";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_PCI3.txt -> dsdt.dsl:29818 LDO3_C 912000 (also USB3); 2nd label = sp12in/stub name */
+		vreg_l3c_0p9: vreg_l3c_0p8: ldo3 {
+			regulator-name = "vreg_l3c_0p9";
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-2 {
+		compatible = "qcom,pmc8380-rpmh-regulators";
+		qcom,pmic-id = "d";
+
+		vdd-l1-supply = <&vreg_s1f_0p7>;
+		vdd-l2-supply = <&vreg_s1f_0p7>;
+		vdd-l3-supply = <&vreg_s4c_1p8>;
+		vdd-s1-supply = <&vreg_vph_pwr>;
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6059 LDO1_D 880000 (also PCI6, UBF0.PRT0/1, URS0/1) */
+		vreg_l1d_0p8: ldo1 {
+			regulator-name = "vreg_l1d_0p8";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6612 LDO2_D 912000 (also UBF0.PRT1/2, URS1/2) */
+		vreg_l2d_0p9: ldo2 {
+			regulator-name = "vreg_l2d_0p9";
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6043 LDO3_D 1800000 (also UBF0.PRTx, URSx) */
+		vreg_l3d_1p8: ldo3 {
+			regulator-name = "vreg_l3d_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-3 {
+		compatible = "qcom,pmc8380-rpmh-regulators";
+		qcom,pmic-id = "e";
+
+		vdd-l2-supply = <&vreg_s1f_0p7>;
+		vdd-l3-supply = <&vreg_s5j_1p2>;
+
+		/* pep/_SB_USB3.txt -> dsdt.dsl:20222 LDO2_E 880000 (also USB4) */
+		vreg_l2e_0p8: ldo2 {
+			regulator-name = "vreg_l2e_0p8";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_PCI3.txt -> dsdt.dsl:29790 LDO3_E 1200000 (also PCI4, PCI5, UFS0, USB3, USB4) */
+		vreg_l3e_1p2: ldo3 {
+			regulator-name = "vreg_l3e_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-4 {
+		compatible = "qcom,pmc8380-rpmh-regulators";
+		qcom,pmic-id = "f";
+
+		vdd-l1-supply = <&vreg_s5j_1p2>;
+		vdd-l2-supply = <&vreg_s5j_1p2>;
+		vdd-l3-supply = <&vreg_s5j_1p2>;
+		vdd-s1-supply = <&vreg_vph_pwr>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:708 (absent in sp12in), no PZ13 ground truth */
+		vreg_s1f_0p7: smps1 {
+			regulator-name = "vreg_s1f_0p7";
+			regulator-min-microvolt = <700000>;
+			regulator-max-microvolt = <1100000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-6 {
+		compatible = "qcom,pm8550ve-rpmh-regulators";
+		qcom,pmic-id = "i";
+
+		vdd-l1-supply = <&vreg_s4c_1p8>;
+		vdd-l2-supply = <&vreg_s5j_1p2>;
+		vdd-l3-supply = <&vreg_s1f_0p7>;
+		vdd-s1-supply = <&vreg_vph_pwr>;
+		vdd-s2-supply = <&vreg_vph_pwr>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:726, no PZ13 ground truth */
+		vreg_s1i_0p9: smps1 {
+			regulator-name = "vreg_s1i_0p9";
+			regulator-min-microvolt = <900000>;
+			regulator-max-microvolt = <920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:733, no PZ13 ground truth */
+		vreg_s2i_1p0: smps2 {
+			regulator-name = "vreg_s2i_1p0";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1100000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6107 LDO1_I 1800000 (also UBF0.PRTx, URSx, USB3, USB4) */
+		vreg_l1i_1p8: ldo1 {
+			regulator-name = "vreg_l1i_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_UFS0.txt -> dsdt.dsl:26916 LDO2_I 1200000 */
+		vreg_l2i_1p2: ldo2 {
+			regulator-name = "vreg_l2i_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_PCI4.txt -> dsdt.dsl:30413 LDO3_I 880000 (also PCI5, UFS0, USB3) */
+		vreg_l3i_0p8: ldo3 {
+			regulator-name = "vreg_l3i_0p8";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-7 {
+		compatible = "qcom,pm8550ve-rpmh-regulators";
+		qcom,pmic-id = "j";
+
+		vdd-l1-supply = <&vreg_s1f_0p7>;
+		vdd-l2-supply = <&vreg_s5j_1p2>;
+		vdd-l3-supply = <&vreg_s1f_0p7>;
+		vdd-s5-supply = <&vreg_vph_pwr>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:771, no PZ13 ground truth */
+		vreg_s5j_1p2: smps5 {
+			regulator-name = "vreg_s5j_1p2";
+			regulator-min-microvolt = <1256000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:6075 LDO1_J 912000 (also UBF0.PRT0, URS0); 2nd label = sp12in/stub name */
+		vreg_l1j_0p9: vreg_l1j_0p8: ldo1 {
+			regulator-name = "vreg_l1j_0p9";
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:5262 LDO2_J 1256000 (also PCI6, UBF0.PRTx, URSx) */
+		vreg_l2j_1p2: ldo2 {
+			regulator-name = "vreg_l2j_1p2";
+			regulator-min-microvolt = <1256000>;
+			regulator-max-microvolt = <1256000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* pep/_SB_GPU0.txt -> dsdt.dsl:5278 LDO3_J 880000 (also PCI3-6, UFS0, UBF0.PRTx, URSx, USB3) */
+		vreg_l3j_0p8: ldo3 {
+			regulator-name = "vreg_l3j_0p8";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&pm8550_gpios {
+	/* dsdt.dsl:56428 \_SB.UCS0 PM01 pin 218 = pm8550 GPIO11 (rtmr0 3p3); config ASSUMED: x1-asus-zenbook-a14.dtsi:1131 */
+	usb0_3p3_reg_en: usb0-3p3-reg-en-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+		input-disable;
+		output-enable;
+	};
+};
+
+&pm8550ve_8_gpios {
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:1142, no PZ13 ground truth */
+	misc_3p3_reg_en: misc-3p3-reg-en-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+		input-disable;
+		output-enable;
+		drive-push-pull;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+&pm8550ve_9_gpios {
+	/* dsdt.dsl:56437 \_SB.UCS0 PM01 pin 535 (rtmr0 1p8); GPIO8 ASSUMED: x1-asus-zenbook-a14.dtsi:1155 */
+	usb0_1p8_reg_en: usb0-1p8-reg-en-state {
+		pins = "gpio8";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+		input-disable;
+		output-enable;
+	};
+};
+
+&pmc8380_3_gpios {
+	/*
+	 * eDP backlight enable: pep/_SB_GPU0.txt -> dsdt.dsl:5322 PMICGPIO DIGITAL_OUTPUT {pmic 3, gpio idx 3
+	 * (0-based -> GPIO4), 0, 1 (VIN1 -> power-source 1), 0x0A, 1, 4}. For the backlight/panel worker.
+	 */
+	edp_bl_en: edp-bl-en-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <1>;
+		input-disable;
+		output-enable;
+	};
+};
+
+&pmc8380_5_gpios {
+	/* dsdt.dsl:56433 \_SB.UCS0 PM01 pin 417 (rtmr0 1p15); GPIO8 ASSUMED: x1-asus-zenbook-a14.dtsi:1176 */
+	usb0_pwr_1p15_reg_en: usb0-pwr-1p15-reg-en-state {
+		pins = "gpio8";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+		input-disable;
+		output-enable;
+	};
+};
+
+/*
+ * QREF/refgen supplies: ASSUMED: from x1-asus-zenbook-a14.dtsi:1275-1294 (same in sp12in), no ACPI equivalent;
+ * consistent with PEP0: PCIe/USB/UFS consumers vote l3c/l3e/l3i/l3j/l1d/l2j (see apps_rsc citations).
+ */
+&tcsr {
+	vdda-qrefrpt0-0p9-supply = <&vreg_l3c_0p9>;
+	vdda-qrefrpt1-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-qrefrpt2-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-qrefrpt3-0p9-supply = <&vreg_l3j_0p8>;
+	vdda-qrefrpt4-0p9-supply = <&vreg_l1d_0p8>;
+	vdda-qrefrx0-0p9-supply = <&vreg_l3c_0p9>;
+	vdda-qrefrx1-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-qrefrx2-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-qrefrx3-0p9-supply = <&vreg_l3j_0p8>;
+	vdda-qrefrx4-0p9-supply = <&vreg_l1d_0p8>;
+	vdda-qreftx0-0p9-supply = <&vreg_l3j_0p8>;
+	vdda-qreftx0-1p2-supply = <&vreg_l2j_1p2>;
+	vdda-qreftx1-0p9-supply = <&vreg_l3j_0p8>;
+	vdda-qreftx1-1p2-supply = <&vreg_l3e_1p2>;
+	vdda-refgen0-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-refgen0-1p2-supply = <&vreg_l3e_1p2>;
+	vdda-refgen2-0p9-supply = <&vreg_l3j_0p8>;
+	vdda-refgen2-1p2-supply = <&vreg_l2j_1p2>;
+};
+
+&tlmm {
+	/* pep/_SB_GPU0.txt -> dsdt.dsl:5294 TLMMGPIO {70, high, func 0, out, pull 3 (up), drive 7 (16mA)} */
+	edp_reg_en: edp-reg-en-state {
+		pins = "gpio70";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	/* pep/_SB_PCI6.txt -> dsdt.dsl:31970 TLMMGPIO {18, high, func 0, out, no pull, 2mA} */
+	nvme_reg_en: nvme-reg-en-state {
+		pins = "gpio18";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* dsdt.dsl:56469 \_SB.UCS0 GpioIo 188; drive/bias ASSUMED: x1-asus-zenbook-a14.dtsi */
+	usb1_pwr_1p15_reg_en: usb1-pwr-1p15-reg-en-state {
+		pins = "gpio188";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* dsdt.dsl:56473 \_SB.UCS0 GpioIo 175; drive/bias ASSUMED: x1-asus-zenbook-a14.dtsi */
+	usb1_pwr_1p8_reg_en: usb1-pwr-1p8-reg-en-state {
+		pins = "gpio175";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* dsdt.dsl:56464 \_SB.UCS0 GpioIo 186; drive/bias ASSUMED: x1-asus-zenbook-a14.dtsi */
+	usb1_pwr_3p3_reg_en: usb1-pwr-3p3-reg-en-state {
+		pins = "gpio186";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:1448, no PZ13 ground truth */
+	wcn_sw_en: wcn-sw-en-state {
+		pins = "gpio214";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+/* ======================= 02-input.dtsi ======================= */
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA) - input / HID / pogo keyboard fragment (worker 2).
+ *
+ * ACPI I2C controller -> hamoa.dtsi node (matched by _CRS Memory32Fixed base + GSIV-32 == SPI):
+ *   \_SB.I2C1 0xb80000 SPI373 -> &i2c0   ECKB  @0x17               (enabled here)
+ *   \_SB.I2C2 0xb84000 SPI583 -> &i2c1   UCS0 retimer @0x08/0x09   (worker 4, Type-C)
+ *   \_SB.I2C4 0xb8c000 SPI585 -> &i2c3   UCS0 retimer @0x08/0x09   (worker 4, Type-C)
+ *   \_SB.I2C5 0xb90000 SPI586 -> &i2c4   no consumer in DSDT       (left disabled)
+ *   \_SB.I2C6 0xb94000 SPI587 -> &i2c5   EC @0x76/0x5b, USB3 eUSB2 repeaters @0x43/0x4f (enabled here)
+ *   \_SB.I2C8 0xb9c000 SPI462 -> &i2c7   UCS0 retimer @0x08/0x09   (worker 4, Type-C)
+ *   \_SB.I2C9 0xa80000 SPI800 -> &i2c8   TSC1 touchscreen @0x10    (enabled here)
+ *   (dsdt.dsl:40325-40817 I2Cn _CRS; hamoa.dtsi i2cN reg/interrupts)
+ *
+ * GIO0 "virtual" GpioInt pins (64*k, k>=4) are Qualcomm direct-connect interrupts: k indexes the
+ * Interrupt() list in \_SB.GIO0._CRS (dsdt.dsl:43046), GSIV-32 = SPI, SPI -> PDC pin via hamoa.dtsi
+ * qcom,pdc-ranges, PDC pin -> TLMM gpio via x1e80100_pdc_map[] (pinctrl-x1e80100.c). Cross-checked:
+ * TSC1 pin 0x3c0 -> gpio51 == PEP0 TSC1 TLMMGPIO 0x33; GIO0 _AEI 0x340 -> gpio92 == GIO0.LIDR pin 0x5c.
+ *
+ * Not described (pure ACPI/OS shims, no _CRS): \_SB.ASUP ASUS2018 (dsdt.dsl:51602, ASUS ATK/WMI-style
+ * control device), \_SB.ASUH ASUH2024 (dsdt.dsl:51611, its HID collections are a Windows virtual HID
+ * from the ASUS driver), \_SB.CIND QTEC0003/PNP0C60 (dsdt.dsl:51629, slate-mode indicator, never
+ * Notify()'d from ASL; no GPIO), \_SB.HPS0 QCOM06D9 (dsdt.dsl:51421, _STA returns 0), \_SB.EC0
+ * (_STA 0; the real EC sits on I2C6, see &i2c5 below).
+ */
+
+
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-0 = <&lid_hall_int_n>, <&vol_up_n_default>, <&vol_down_n_default>;
+		pinctrl-names = "default";
+
+		/*
+		 * dsdt.dsl:43022 \_SB.GIO0.LIDR = gpio 0x5c (92), copied into \_SB.LID0.LIDB which _LID
+		 * returns (1 = open) -> low = closed. dsdt.dsl:43096 GIO0._AEI pin 0x340 (-> gpio92)
+		 * ActiveBoth, wake, PullNone; _EVT 0x340 Notify(LID0) at dsdt.dsl:43153.
+		 */
+		switch-lid {
+			gpios = <&tlmm 92 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_ANY>;
+		};
+
+		/*
+		 * dsdt.dsl:58728 \_SB.BTNS (ACPI0011) GpioInt PM01 pin 213, ActiveBoth, PullUp;
+		 * _DSD dsdt.dsl:58775 maps it to usage 0x0C/0xE9 (Volume Increment).
+		 * PM01 pin = 207 + pm8550 gpio#: DERIVED from \_SB.UCS0 PM01 GpioIo 217/218 (dsdt.dsl:56405)
+		 * == pm8550 gpio10/11 retimer reset/enable on x1-crd.dtsi:1019/417 and x1-asus-zenbook-a14.dtsi:840/386;
+		 * agrees with x1-crd.dtsi:60 (vol-up = pm8550 gpio6).
+		 */
+		key-vol-up {
+			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>; /* ASSUMED: from x1p42100-microsoft-sp12in.dts:58, ACPI debounce 0 */
+			linux,can-disable;
+			wakeup-source;
+		};
+
+		/* dsdt.dsl:58728 \_SB.BTNS PM01 pin 215 -> usage 0x0C/0xEA (Volume Decrement) => pm8550 gpio8 (see above) */
+		key-vol-down {
+			gpios = <&pm8550_gpios 8 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>; /* ASSUMED: from x1p42100-microsoft-sp12in.dts:66 */
+			linux,can-disable;
+			wakeup-source;
+		};
+
+		/*
+		 * Power key: dsdt.dsl:58728 BTNS PM01 pin 7 -> usage 0x01/0x81 (System Power Down) is the
+		 * PMK8550 PON KPDPWR irq (hamoa-pmics.dtsi pon_pwrkey, irq 0x13/7), already enabled there.
+		 */
+	};
+};
+
+/* \_SB.I2C1 -> i2c0 */
+&i2c0 {
+	clock-frequency = <400000>; /* dsdt.dsl:51254 \_SB.ECKB I2cSerialBusV2 ConnectionSpeed 400000 */
+
+	status = "okay";
+
+	/*
+	 * \_SB.ECKB QTEC0001 / PNP0C50 UID 3 (dsdt.dsl:51239): HID-over-I2C endpoint served by the EC
+	 * (enumerates in Windows as HID\QTEC0001, OK). Hotkey / system-control HID; the detachable
+	 * keyboard itself is USB (see &usb_mp).
+	 */
+	hid@17 {
+		compatible = "hid-over-i2c";
+		reg = <0x17>; /* dsdt.dsl:51254 ECKB I2cSerialBusV2 SlaveAddress 0x17 on \_SB.I2C1 */
+
+		hid-descr-addr = <0x1>; /* dsdt.dsl:51304 ECKB _DSM(HID I2C, func 1) returns One */
+		/*
+		 * dsdt.dsl:51254 ECKB GpioInt GIO0 pin 0x180 (-> GIO0 int idx 6, GSIV 595 -> PDC 88 -> gpio67),
+		 * Edge, ActiveLow, wake, PullUp. (x1-asus-zenbook-a14.dtsi:990 uses gpio67 LEVEL_LOW for its
+		 * EC keyboard; switch to that if events are lost.)
+		 */
+		interrupts-extended = <&tlmm 67 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-0 = <&eckb_int_n>;
+		pinctrl-names = "default";
+
+		wakeup-source;
+	};
+};
+
+/* \_SB.I2C6 -> i2c5 */
+&i2c5 {
+	clock-frequency = <400000>; /* dsdt.dsl:55987 USB3 I2cSerialBusV2 0x43/0x4f ConnectionSpeed 400000 */
+
+	status = "okay";
+
+	/*
+	 * dsdt.dsl:55987 \_SB.USB3 _CRS: GpioIo GIO0 6, GpioIo GIO0 184 (OutputOnly), I2C6 @0x43, I2C6 @0x4f
+	 * = the two multiport eUSB2 repeaters (PTN3222) + their resets, paired in order; same
+	 * 0x43/gpio6 -> hsphy0, 0x4f/gpio184 -> hsphy1 pairing as hamoa-iot-evk.dts:810-850,1580-1586.
+	 * Supplies: pep/_SB_USB3.txt -> dsdt.dsl:20155 LDO4_B 1800000 uV, dsdt.dsl:20197 LDO13_B 3072000 uV.
+	 */
+	eusb3_repeater: redriver@43 {
+		compatible = "nxp,ptn3222";
+		reg = <0x43>;
+		#phy-cells = <0>;
+
+		vdd3v3-supply = <&vreg_l13b_3p0>; /* pep/_SB_USB3.txt -> dsdt.dsl:20197 LDO13_B 3.072 V */
+		vdd1v8-supply = <&vreg_l4b_1p8>; /* pep/_SB_USB3.txt -> dsdt.dsl:20155 LDO4_B 1.8 V */
+
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>; /* dsdt.dsl:55987 USB3 GpioIo GIO0 pin 6 */
+
+		pinctrl-0 = <&eusb3_reset_n>;
+		pinctrl-names = "default";
+	};
+
+	/* \_SB.USB3.RHUB.MP1 hosts the pogo keyboard 0B05:1B6E (pnp-resources.json) -> this repeater */
+	eusb6_repeater: redriver@4f {
+		compatible = "nxp,ptn3222";
+		reg = <0x4f>;
+		#phy-cells = <0>;
+
+		vdd3v3-supply = <&vreg_l13b_3p0>; /* pep/_SB_USB3.txt -> dsdt.dsl:20197 LDO13_B 3.072 V */
+		vdd1v8-supply = <&vreg_l4b_1p8>; /* pep/_SB_USB3.txt -> dsdt.dsl:20155 LDO4_B 1.8 V */
+
+		reset-gpios = <&tlmm 184 GPIO_ACTIVE_LOW>; /* dsdt.dsl:55987 USB3 GpioIo GIO0 pin 184 */
+
+		pinctrl-0 = <&eusb6_reset_n>;
+		pinctrl-names = "default";
+	};
+
+	/*
+	 * EC: dsdt.dsl:48017/48024 \_SB.I2C6 GenericSerialBus regions @0x76 (UMPC) and @0x5b (UM5B),
+	 * 400 kHz; EC event IRQ = GIO0 _AEI pin 0x140 (-> gpio66, dsdt.dsl:43129 _EVT calls I2C6.INTR).
+	 * No Linux binding for this EC yet. TODO(bringup): EC driver (fan, battery, slate mode).
+	 */
+};
+
+/*
+ * \_SB.I2C9 (0xa80000) is QUP_1_SE_0 under qupv3_1 (hamoa.dtsi geniqup@ac0000, disabled by default).
+ * Phase 2 root cause for the dead touchscreen: the wrapper was never enabled, so a80000.i2c never probed
+ * (live-telemetry/buses.txt: only i2c-0..3 = i2c0/i2c3/i2c5/i2c7 existed). Same as x1-crd.dtsi:1398.
+ */
+&qupv3_1 {
+	status = "okay"; /* dsdt.dsl:51336 TSC1 _DEP \_SB.I2C9 */
+};
+
+/* \_SB.I2C9 -> i2c8 */
+&i2c8 {
+	clock-frequency = <400000>; /* dsdt.dsl:51344 \_SB.TSC1 I2cSerialBusV2 ConnectionSpeed 400000 */
+
+	status = "okay";
+
+	/* \_SB.TSC1 ELAN9008 / PNP0C50, SUBSYS_CRD08380 (pnp-resources.json): touchscreen + pen */
+	touchscreen@10 {
+		compatible = "hid-over-i2c";
+		reg = <0x10>; /* dsdt.dsl:51344 TSC1 I2cSerialBusV2 SlaveAddress 0x10 on \_SB.I2C9 */
+
+		hid-descr-addr = <0x1>; /* dsdt.dsl:51399 TSC1 _DSM(HID I2C, func 1) returns One */
+		/*
+		 * dsdt.dsl:51344 TSC1 GpioInt GIO0 pin 0x3c0 (-> GIO0 int idx 15, GSIV 586 -> PDC 79 -> gpio51),
+		 * Level, ActiveLow, wake, PullUp; pep/_SB_TSC1.txt -> dsdt.dsl:40234 TLMMGPIO 0x33 input pull-up.
+		 */
+		interrupts-extended = <&tlmm 51 IRQ_TYPE_LEVEL_LOW>;
+
+		/* No PMICVREGVOTE in pep/_SB_TSC1.txt (dsdt.dsl:40165-40285); rails likely always-on */
+		vdd-supply = <&vreg_misc_3p3>; /* ASSUMED: from x1-crd.dtsi:1158, no PZ13 ground truth */
+		vddl-supply = <&vreg_l15b_1p8>; /* ASSUMED: from x1-crd.dtsi:1159, no PZ13 ground truth */
+
+		/* pep/_SB_TSC1.txt -> dsdt.dsl:40225 DELAY 0xc8 after reset release (unit assumed ms) */
+		post-power-on-delay-ms = <200>;
+
+		pinctrl-0 = <&ts0_default>;
+		pinctrl-names = "default";
+
+		wakeup-source; /* dsdt.dsl:51344 GpioInt ExclusiveAndWake */
+	};
+};
+
+&pm8550_gpios {
+	/* dsdt.dsl:58728 BTNS PM01 pin 213 PullUp (mapping: see gpio-keys) */
+	vol_up_n_default: vol-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>; /* ASSUMED: from x1-crd.dtsi:1325 (1.8 V), no PZ13 ground truth */
+		bias-pull-up;
+		input-enable;
+	};
+
+	/* dsdt.dsl:58728 BTNS PM01 pin 215 PullUp */
+	vol_down_n_default: vol-down-n-state {
+		pins = "gpio8";
+		function = "normal";
+		power-source = <1>; /* ASSUMED: from x1p42100-microsoft-sp12in.dts:886, no PZ13 ground truth */
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+&tlmm {
+	/* dsdt.dsl:51254 ECKB GpioInt -> gpio67, PullUp */
+	eckb_int_n: eckb-int-n-state {
+		pins = "gpio67";
+		function = "gpio";
+		bias-pull-up;
+	};
+
+	/* dsdt.dsl:55987 USB3 GpioIo pin 6 OutputOnly; held in reset until the ptn3222 driver probes */
+	eusb3_reset_n: eusb3-reset-n-state {
+		pins = "gpio6";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	/* dsdt.dsl:55987 USB3 GpioIo pin 184 OutputOnly */
+	eusb6_reset_n: eusb6-reset-n-state {
+		pins = "gpio184";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	/* dsdt.dsl:43022 GIO0.LIDR gpio92; dsdt.dsl:43096 _AEI PullNone */
+	lid_hall_int_n: lid-hall-int-n-state {
+		pins = "gpio92";
+		function = "gpio";
+		bias-disable;
+	};
+
+	ts0_default: ts0-default-state {
+		/* pep/_SB_TSC1.txt -> dsdt.dsl:40234 TLMMGPIO {0x33 (51), input, pull 3 = pull-up} */
+		int-n-pins {
+			pins = "gpio51";
+			function = "gpio";
+			bias-pull-up;
+		};
+
+		/*
+		 * pep/_SB_TSC1.txt -> dsdt.dsl:40188/40211 TLMMGPIO {0x30 (48), output, 0 -> DELAY 5 -> 1,
+		 * pull 0, drive 0 (2 mA)}: active-low reset, released high in D0.
+		 */
+		reset-n-pins {
+			pins = "gpio48";
+			function = "gpio";
+			output-high;
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};
+
+/* \_SB.USB3 (QCOM0D08 UID 3, dsdt.dsl:55973) = multiport host xHCI @0xa400000; pogo keyboard on MP1 */
+&usb_mp {
+	status = "okay";
+};
+
+&usb_mp_hsphy0 {
+	vdd-supply = <&vreg_l2e_0p8>; /* pep/_SB_USB3.txt -> dsdt.dsl:20225 LDO2_E 880000 uV */
+	vdda12-supply = <&vreg_l3e_1p2>; /* pep/_SB_USB3.txt -> dsdt.dsl:20211 LDO3_E 1200000 uV */
+
+	phys = <&eusb3_repeater>;
+
+	status = "okay";
+};
+
+&usb_mp_hsphy1 {
+	vdd-supply = <&vreg_l2e_0p8>; /* pep/_SB_USB3.txt -> dsdt.dsl:20225 LDO2_E 880000 uV */
+	vdda12-supply = <&vreg_l3e_1p2>; /* pep/_SB_USB3.txt -> dsdt.dsl:20211 LDO3_E 1200000 uV */
+
+	phys = <&eusb6_repeater>;
+
+	status = "okay";
+};
+
+&usb_mp_qmpphy0 {
+	/*
+	 * pep/_SB_USB3.txt -> dsdt.dsl:20183 LDO3_C 912000 uV. Label per _stub-regulators.dtsi
+	 * (vreg_l3c_0p8); x1-asus-zenbook-a14.dtsi calls the same rail vreg_l3c_0p9 - reconcile at merge.
+	 */
+	vdda-phy-supply = <&vreg_l3c_0p8>;
+	vdda-pll-supply = <&vreg_l3e_1p2>; /* pep/_SB_USB3.txt -> dsdt.dsl:20211 LDO3_E 1200000 uV */
+
+	status = "okay";
+};
+
+&usb_mp_qmpphy1 {
+	vdda-phy-supply = <&vreg_l3c_0p8>; /* pep/_SB_USB3.txt -> dsdt.dsl:20183 LDO3_C 912000 uV */
+	vdda-pll-supply = <&vreg_l3e_1p2>; /* pep/_SB_USB3.txt -> dsdt.dsl:20211 LDO3_E 1200000 uV */
+
+	status = "okay";
+};
+/* ======================= 03-pcie.dtsi ======================= */
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA, X1P42100) - fragment 03: PCIe / NVMe / Wi-Fi+BT / SD Express / debug UART / UFS
+ *
+ * ACPI root complex -> hamoa.dtsi/purwa.dtsi mapping (matched by address window, cross-checked with the
+ * PEP0 gcc_pcie_N clocks/GDSCs each PCIx votes):
+ *
+ *  ACPI  _SEG  MCFG.dsl ECAM   _CRS 32-bit MMIO window (dsdt.dsl)   PEP0 clocks       DT node   PZ13 device
+ *  PCI0   0    0x4_0000_0000   (no MMIO, RP1 empty)                  gcc_pcie_0_*      -         unused, not in hamoa.dtsi
+ *  PCI1   1    0x5_0000_0000   (no MMIO, RP1 empty)                  gcc_pcie_1_*      -         unused, not in hamoa.dtsi
+ *  PCI2   2    0x60_0000_0000  (no MMIO, RP1 empty)                  gcc_pcie_2_*      -         unused, not in hamoa.dtsi
+ *  PCI3   3    0x7_4000_0000   0x7a000000-0x7bffffff + 64-bit        gcc_pcie_3_*      pcie3     Realtek RTS5264 SD Express
+ *                              0x7_4020_0000.. (dsdt.dsl:45818-45826; hamoa pcie3 64-bit range 0x7_4000_0000)
+ *  PCI4   4    0x7c000000      0x7c300000-0x7dffffff (dsdt.dsl:46280) gcc_pcie_4_*      pcie4     WCN7850 Wi-Fi (17cb:1107)
+ *  PCI5   5    0x7e000000      (dsdt.dsl:46829)                      gcc_pcie_5_*      pcie5     WWAN MHI slot, absent
+ *  PCI6   6    0x70000000      0x70300000-0x71ffffff (dsdt.dsl:47232) gcc_pcie_6a_*     pcie6a    Micron NVMe (1344:5413)
+ *  PCI7   7    0x74000000      0x74300000-0x75ffffff (dsdt.dsl:47622) (none)           -         unused (6b), not in hamoa.dtsi
+ *
+ *  hamoa.dtsi dbi bases: pcie3 0x78000000, pcie4 0x7c000000, pcie5 0x7e000000, pcie6a 0x70000000.
+ *  purwa.dtsi deletes the hamoa pcie3_phy (gen4x8 @0x1be0000) but RE-ADDS pcie3_phy @0x1bd4000
+ *  (qcom,x1p42100-qmp-gen4x4-pcie-phy, status disabled) and sets pcie3 num-lanes = <4>, so pcie3 is usable.
+ *
+ *  PERST# pins: \_SB.QPPX._CRS (dsdt.dsl:44263-44310) lists one GpioIo per root port PCI0..PCI7:
+ *  0,0,0,143,146,0,152,155 (no pull). WAKE# pins are NOT in ACPI: RPx _CRS GpioInt uses virtual GIO0 pins
+ *  0x200/0x240/0x2C0 (PDC/QPPX-signalled), so wake-gpios below are ASSUMED from the hamoa reference boards.
+ *  CLKREQ# pins: PEP0 TLMMGPIO (func 1, pull-up) per PCIx.
+ *  UFS: \_SB.UFS0 (QCOM24A5, dsdt.dsl:378) is NOT present in pnp-resources.json (no QCOM24A5 instance);
+ *  Windows boots from NVMe -> ufs_mem_hc / ufs_mem_phy stay disabled (hamoa default).
+ *  SDC2 (QCOM2466) is likewise absent from pnp-resources.json -> sdhc_2 stays disabled.
+ *
+ *  NOTE for worker 1 (vreg_nvme): pep/_SB_PCI6.txt -> dsdt.dsl:31970 TLMMGPIO {0x12 (gpio18), out, high}
+ *  in D0 and dsdt.dsl:32598 {gpio18, low} in D3 -> vreg_nvme is enabled by TLMM gpio18 (active high).
+ */
+
+
+/ {
+	aliases {
+		serial0 = &uart21;	/* debug UART, see &uart21 below */
+		serial1 = &uart14;	/* Bluetooth */
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	/*
+	 * SD Express (RTS5264) 3.3V rail. pep/_SB_PCI3.txt -> dsdt.dsl:29758 PMICGPIO
+	 * "IOCTL_PM_GPIO_CONFIG_DIGITAL_OUTPUT" PMIC 3 (pmc8380_3, sid 3) GPIO index 7 (0-based => GPIO8),
+	 * re-applied in D3 at dsdt.dsl:30298. Index mapping verified with GPU0 PMICGPIO idx 3 == the
+	 * eDP backlight enable pmc8380_3 GPIO4 used by x1-crd.dtsi:1231 / x1-asus-vivobook-s15.dtsi:871.
+	 * TODO(bringup): PEP field encoding (level vs. vin) is unknown -> polarity ASSUMED active-high.
+	 * TODO(bringup): dsdt.dsl:29774 also configures pmc8380_3 GPIO6 (idx 5) as digital output in D0 only;
+	 * role unknown (1.8V rail? card power?) - not modelled.
+	 */
+	vreg_sdx_3p3: regulator-sdx-3p3 {
+		compatible = "regulator-fixed";
+
+		regulator-name = "VREG_SDX_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+
+		gpio = <&pmc8380_3_gpios 8 GPIO_ACTIVE_HIGH>;	/* pep/_SB_PCI3.txt -> dsdt.dsl:29758 */
+		enable-active-high;	/* ASSUMED, see TODO above */
+	};
+
+	wcn7850-pmu {
+		compatible = "qcom,wcn7850-pmu";
+
+		/* No PEP0 table exists for WLN/BTH0: rails ASSUMED from x1-asus-vivobook-s15.dtsi:352-357 */
+		vdd-supply = <&vreg_wcn_0p95>;
+		vddio-supply = <&vreg_l15b_1p8>;	/* ASSUMED: x1-asus-vivobook-s15.dtsi:353 */
+		vddaon-supply = <&vreg_wcn_0p95>;
+		vdddig-supply = <&vreg_wcn_0p95>;
+		vddrfa1p2-supply = <&vreg_wcn_1p9>;
+		vddrfa1p8-supply = <&vreg_wcn_1p9>;
+
+		/* dsdt.dsl:44504 \_SB.QPPX.GWLE GpioIo pin 0x75; QPPX._RST(4) (dsdt.dsl:44527) pulses it for PCI4 */
+		wlan-enable-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+		/* dsdt.dsl:58848 \_SB.BTH0._CRS GpioIo pin 0x74 (PullDown) */
+		bt-enable-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&wcn_wlan_en>, <&wcn_bt_en>;
+		pinctrl-names = "default";
+
+		regulators {
+			vreg_pmu_rfa_cmn: ldo0 {
+				regulator-name = "vreg_pmu_rfa_cmn";
+			};
+
+			vreg_pmu_aon_0p59: ldo1 {
+				regulator-name = "vreg_pmu_aon_0p59";
+			};
+
+			vreg_pmu_wlcx_0p8: ldo2 {
+				regulator-name = "vreg_pmu_wlcx_0p8";
+			};
+
+			vreg_pmu_wlmx_0p85: ldo3 {
+				regulator-name = "vreg_pmu_wlmx_0p85";
+			};
+
+			vreg_pmu_btcmx_0p85: ldo4 {
+				regulator-name = "vreg_pmu_btcmx_0p85";
+			};
+
+			vreg_pmu_rfa_0p8: ldo5 {
+				regulator-name = "vreg_pmu_rfa_0p8";
+			};
+
+			vreg_pmu_rfa_1p2: ldo6 {
+				regulator-name = "vreg_pmu_rfa_1p2";
+			};
+
+			vreg_pmu_rfa_1p8: ldo7 {
+				regulator-name = "vreg_pmu_rfa_1p8";
+			};
+
+			vreg_pmu_pcie_0p9: ldo8 {
+				regulator-name = "vreg_pmu_pcie_0p9";
+			};
+
+			vreg_pmu_pcie_1p8: ldo9 {
+				regulator-name = "vreg_pmu_pcie_1p8";
+			};
+		};
+	};
+};
+
+/* ---- PCI3 -> pcie3: Realtek RTS5264 SD Express reader (\_SB.PCI3.RP1.EP1, PCI\VEN_10EC&DEV_5264) ---- */
+&pcie3 {
+	/* pep/_SB_PCI3.txt -> dsdt.dsl:29758 PMIC GPIO-switched card rail (see vreg_sdx_3p3) */
+	vddpe-3v3-supply = <&vreg_sdx_3p3>;
+
+	pinctrl-0 = <&pcie3_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie3_phy {
+	/* pep/_SB_PCI3.txt -> dsdt.dsl:29818 LDO3_C 912000 uV */
+	vdda-phy-supply = <&vreg_l3c_0p8>;
+	/* pep/_SB_PCI3.txt -> dsdt.dsl:29790 LDO3_E 1200000 uV */
+	vdda-pll-supply = <&vreg_l3e_1p2>;
+
+	status = "okay";
+};
+
+&pcie3_port0 {
+	/* dsdt.dsl:44286 \_SB.QPPX._CRS GpioIo #3 (PCI3) pin 0x8F */
+	reset-gpios = <&tlmm 143 GPIO_ACTIVE_LOW>;
+	/* ASSUMED: x1e80100-microsoft-romulus.dtsi:1113 / purwa-iot-som.dtsi:519, no PZ13 ground truth */
+	wake-gpios = <&tlmm 145 GPIO_ACTIVE_LOW>;
+};
+
+/* ---- PCI4 -> pcie4: WCN7850 / FastConnect 7800 Wi-Fi (\_SB.PCI4.RP1.WLN, 17cb:1107 subsys e0ef:105b) ---- */
+&pcie4 {
+	pinctrl-0 = <&pcie4_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie4_phy {
+	/* pep/_SB_PCI4.txt -> dsdt.dsl:30413 LDO3_I 880000 uV */
+	vdda-phy-supply = <&vreg_l3i_0p8>;
+	/* pep/_SB_PCI4.txt -> dsdt.dsl:30399 LDO3_E 1200000 uV */
+	vdda-pll-supply = <&vreg_l3e_1p2>;
+
+	status = "okay";
+};
+
+&pcie4_port0 {
+	/* dsdt.dsl:44290 \_SB.QPPX._CRS GpioIo #4 (PCI4) pin 0x92 */
+	reset-gpios = <&tlmm 146 GPIO_ACTIVE_LOW>;
+	/* ASSUMED: x1-asus-vivobook-s15.dtsi:916, no PZ13 ground truth */
+	wake-gpios = <&tlmm 148 GPIO_ACTIVE_LOW>;
+
+	wifi@0 {
+		compatible = "pci17cb,1107";	/* pnp-resources.json PCI\VEN_17CB&DEV_1107&SUBSYS_E0EF105B */
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+	};
+};
+
+/* PCI5 -> pcie5: WWAN MHI slot (\_SB.PCI5.RP1.MHI), no modem fitted / not in pnp-resources.json: left disabled */
+
+/* ---- PCI6 -> pcie6a: Micron NVMe boot drive (\_SB.PCI6.RP1.NVME, 1344:5413) ---- */
+&pcie6a {
+	/* pep/_SB_PCI6.txt -> dsdt.dsl:31970 TLMMGPIO gpio18 high in D0 = NVMe 3.3V enable (worker 1) */
+	vddpe-3v3-supply = <&vreg_nvme>;
+
+	pinctrl-0 = <&pcie6a_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie6a_phy {
+	/* pep/_SB_PCI6.txt -> dsdt.dsl:32000 LDO1_D 880000 uV */
+	vdda-phy-supply = <&vreg_l1d_0p8>;
+	/* pep/_SB_PCI6.txt -> dsdt.dsl:31985 LDO2_J 1256000 uV */
+	vdda-pll-supply = <&vreg_l2j_1p2>;
+
+	status = "okay";
+};
+
+&pcie6a_port0 {
+	/* dsdt.dsl:44299 \_SB.QPPX._CRS GpioIo #6 (PCI6) pin 0x98 */
+	reset-gpios = <&tlmm 152 GPIO_ACTIVE_LOW>;
+	/* ASSUMED: x1-asus-vivobook-s15.dtsi:952, no PZ13 ground truth */
+	wake-gpios = <&tlmm 154 GPIO_ACTIVE_LOW>;
+};
+
+&tlmm {
+	pcie3_default: pcie3-default-state {
+		clkreq-n-pins {
+			pins = "gpio144";	/* pep/_SB_PCI3.txt -> dsdt.dsl:30040 TLMMGPIO {0x90, func 1, pull-up} */
+			function = "pcie3_clk";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		perst-n-pins {
+			pins = "gpio143";	/* dsdt.dsl:44286 \_SB.QPPX GpioIo PullNone */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		wake-n-pins {
+			pins = "gpio145";	/* ASSUMED: purwa-iot-som.dtsi:519 */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	pcie4_default: pcie4-default-state {
+		clkreq-n-pins {
+			pins = "gpio147";	/* pep/_SB_PCI4.txt -> dsdt.dsl:30629 TLMMGPIO {0x93, func 1, pull-up} */
+			function = "pcie4_clk";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		perst-n-pins {
+			pins = "gpio146";	/* dsdt.dsl:44290 \_SB.QPPX GpioIo PullNone */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		wake-n-pins {
+			pins = "gpio148";	/* ASSUMED: x1-asus-vivobook-s15.dtsi:1137 */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	pcie6a_default: pcie6a-default-state {
+		clkreq-n-pins {
+			pins = "gpio153";	/* pep/_SB_PCI6.txt -> dsdt.dsl:32284 TLMMGPIO {0x99, func 1, pull-up} */
+			function = "pcie6a_clk";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		perst-n-pins {
+			pins = "gpio152";	/* dsdt.dsl:44299 \_SB.QPPX GpioIo PullNone */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		wake-n-pins {
+			pins = "gpio154";	/* ASSUMED: x1-asus-vivobook-s15.dtsi:1160 */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	wcn_bt_en: wcn-bt-en-state {
+		pins = "gpio116";	/* dsdt.dsl:58848 \_SB.BTH0 GpioIo 0x74, PullDown */
+		function = "gpio";
+		drive-strength = <16>;	/* ASSUMED: x1-asus-vivobook-s15.dtsi:1205 */
+		bias-pull-down;
+	};
+
+	wcn_wlan_en: wcn-wlan-en-state {
+		pins = "gpio117";	/* dsdt.dsl:44504 \_SB.QPPX.GWLE GpioIo 0x75, PullNone */
+		function = "gpio";
+		drive-strength = <16>;	/* ASSUMED: x1-asus-vivobook-s15.dtsi:1219 */
+		bias-disable;
+	};
+};
+
+/*
+ * Bluetooth UART: \_SB.UR15 "QUP_1_SE_6,4W,BT" Memory32Fixed 0x00a98000/0x4000, SPI 0x346-32 = 806
+ * (dsdt.dsl:40859-40861) == hamoa.dtsi uart14 serial@a98000 (GIC_SPI 806). \_SB.BTH0 (QCOM0C6B, dsdt.dsl:58821)
+ * sits on UR15 (UartSerialBus, dsdt.dsl:58843 initial 115200 baud).
+ */
+&uart14 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7850-bt";
+		max-speed = <3200000>;	/* ASSUMED: x1-asus-vivobook-s15.dtsi:1229 */
+
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+	};
+};
+
+/*
+ * Debug UART / earlycon fallback: SPCR.dsl + DBG2.dsl Address 0x0000000000894000 (subtype 0x13 = Qualcomm GENI),
+ * \_SB.UARD "QUP_2_SE_5,DBG" Memory32Fixed 0x00894000 (dsdt.dsl:40887-40892) == hamoa.dtsi uart21 serial@894000.
+ * earlycon: "earlycon=qcom_geni,0x894000". TODO(bringup): pads are likely test points only on the PZ13.
+ */
+&uart21 {
+	compatible = "qcom,geni-debug-uart";
+	status = "okay";
+};
+
+/* UFS: \_SB.UFS0 (dsdt.dsl:378) not enumerated in pnp-resources.json, no UFS part fitted: ufs_mem_hc/ufs_mem_phy left disabled */
+/* ======================= 05-stubs.dtsi ======================= */
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA): battery/USB-C glink, remoteprocs, thermal, audio + safety stubs.
+ * Worker 5 fragment. Connectors (connector@0/1 + ports graph) under pmic_glink are Worker 4's.
+ * Debug UART alias (serial0 = &uart21) is Worker 3's; chosen/stdout-path is the integrator's.
+ *
+ * Fan: NOT described (no upstream driver for the Qualcomm fan-EC interface yet). For reference:
+ *   \_SB.FECI QCOM0D05 (dsdt.dsl:48828-49070) _DEP \_SB.I2C6 (dsdt.dsl:48855). It talks to the EC on
+ *   I2C6 @ 400 kHz, addr 0x76 (\_SB.I2C6.UMPC, dsdt.dsl:48017-48022) and 0x5b (\_SB.I2C6.UM5B,
+ *   dsdt.dsl:48024-48029). _DSM fn 1 pushes SoC Tj/10 to EC reg 0xC6 (dsdt.dsl:48917); fn 0x15 hands
+ *   fan control EC<->OS via ECCW(0x02, 0x86, 1/0) (dsdt.dsl:49016-49035). EC IRQ arrives as GIO0 _EVT
+ *   0x140 -> \_SB.I2C6.INTR() (dsdt.dsl:43129-43136). \_SB.FAN1 PNP0C0B (dsdt.dsl:49072-49180) is
+ *   present (_STA 0x0F); \_SB.FAN2 (dsdt.dsl:49182-49294) only if PSUB=="IDPS8380" or FNTR bit1
+ *   (dsdt.dsl:49203) and is absent from the PnP tree -> one fan, EC-controlled autonomously.
+ *
+ * Skin/board thermistor zones: none exposed by ACPI to the OS beyond FECI; siblings (zenbook-a14,
+ * vivobook-s15, sp12in) add none either. SoC/PMIC zones come from hamoa.dtsi/hamoa-pmics.dtsi.
+ *
+ * Not present in hamoa.dtsi, so nothing to disable: mdss_dsi*, camss, cci*, ipa.
+ * crypto@1dfa000 left at its hamoa.dtsi default (enabled on every x1 sibling). UFS is Worker 3's.
+ */
+
+
+/*
+ * Purwa SKU has no 6th PMC8380 (SPMI SID 6).
+ * ASSUMED: from x1p42100-asus-zenbook-a14.dtsi:12-14 (every x1p42100 board in linux-next does the same);
+ * PZ13 evidence is only negative: PEP0 PMICVREGVOTE rails use PMIC letters b/c/d/e/i/j only.
+ */
+
+/ {
+	/*
+	 * \_SB.PMGK QCOM0C8E (dsdt.dsl:1099-1441) = PMIC GLINK; battery manager runs in the ADSP
+	 * "charger_pd" (battmgr.jsn:10). UCSI \_SB.UCSI USBC000 (dsdt.dsl:56260-56392) has two
+	 * connectors UCN0/UCN1 (dsdt.dsl:56287, 56301); ADSP usbpd_cfg conn-num = 2
+	 * (adsp_dtbs.elf usbpd_cfg/ucsi_cap_cfg_hlos).
+	 */
+	pmic_glink: pmic-glink {
+		compatible = "qcom,x1e80100-pmic-glink",
+			     "qcom,sm8550-pmic-glink",
+			     "qcom,pmic-glink";
+		/* dsdt.dsl:56406 \_SB.UCS0 _CRS: GpioIo(Shared, PullNone) \_SB.GIO0 pin 121 (port 0 CC orientation) */
+		/* dsdt.dsl:56442 \_SB.UCS0 _CRS: GpioIo(Shared, PullNone) \_SB.GIO0 pin 123 (port 1 CC orientation) */
+		/* (UCS0 also lists pin 125 at dsdt.dsl:56478 for a 3rd port; UCSI has only 2 connectors -> unused) */
+		orientation-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>,
+				    <&tlmm 123 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+/*
+ * PZ13 audio: 2x WSA8845 speakers on swr0 (WSA macro) + 3 DMICs on the VA macro. No WCD, no headset.
+ * Phase 2 (Worker 4) result; swr1/swr2/swr3 stay disabled (no WCD codec, no headset jack).
+ *
+ * Evidence (Windows driver INFs are UTF-16; line numbers after iconv, files under
+ * /mnt/win/Windows/System32/DriverStore/FileRepository/):
+ *  AUCD = qcaucd_ext_crd8380.inf_arm64_489baa810612f3e4/qcaucd_ext_crd8380.inf, binds
+ *         ADCM\VEN_QCOM&DEV_0CC1&SUBSYS_1EA31043 (:42; _SUB 1EA31043 = dsdt.dsl:41015):
+ *    :70-76  NumSlaveTypes=1, SlaveType=0 (WSA), SlaveInterface=2 (SWR), SlaveInstance=0 (WSA macro 1
+ *            = swr0), SlaveConnectionType=1 (internal boost). No WCD slave.  :67 IsMBHCReq=0 (no jack).
+ *    :59-62  exactly 1 codec GPIO, ACPI resource index 0, initial value 0  -> dsdt.dsl:41026 GpioIo pin 204
+ *    :93-95  interrupts: 0=WAKEUP (dsdt.dsl:41026 GpioInt pin 448), 3=SWR_WSA (dsdt.dsl:41026 Interrupt 202
+ *            = GSIV 202 = GIC_SPI 170 = hamoa.dtsi swr0 soundwire@6b10000 interrupts)
+ *    :91     ExternalMicBiasNeeded=1 (DMICs biased from a PMIC LDO, no WCD micbias)
+ *  ACDResources.bin (same dir, AUCD power-resource data, `strings -t x`): PMICVREGVOTE LDO15_B 1800000 uV
+ *    (@0x230, @0x464), LDO1_B 1800000 uV (@0xb37), TLMMGPIO {193, ..., pull 1} + EGPIO_DISABLE (@0xde4).
+ *  qcaudminiportcrd_extension8380.inf_arm64_6cf6214e24b68268/qcaudminiportCRD_Extension8380.inf (:25 1EA31043):
+ *    :82-98  TopologySpeaker InstallEndpoint=1, 2 ch, EpLocnMask 3; :44 MapSpkrStereoChToQuadDevices=0 -> 2 amps
+ *    :99,127 SpeakerHeadset/MicHeadset InstallEndpoint=0 (no 3.5mm jack)
+ *  qcasd_crd_extension8380.inf_arm64_178619c7f5b8eacc/qcasd_CRD_Extension8380.inf (:25 ADCM DEV_0CE6 1EA31043):
+ *    :59 MicArray1 InstallEndpoint=1, :82-83 3 ch / EpLocnMask 7, :94 NumberOfMicrophones=3
+ *  hw-dumps/unpacked/pnp-resources.json: endpoints "Speakers (Qualcomm Aqstic Audio Adapter Device)" +
+ *    "Microphone Array (Qualcomm Aqstic ACX Static Endpoints Audio Device)" only.
+ *  No Cirrus/TI/AW/Realtek audio driver in DriverStore (live-telemetry/driverstore-dirs.txt; oem4/oem286 =
+ *    Realtek card reader RtsPer, oem155 = Dolby DAX APO).
+ *
+ * GIO0 decoding (method of board DTS "GIO0 virtual GpioInt pins" note):
+ *  pin 204 < 256 -> TLMM gpio204 (live: /sys/kernel/debug/gpio "gpio204 : egpio" = handed to LPASS island;
+ *    Linux reclaims it by muxing function "gpio", pinctrl-msm.c:238-240).
+ *  pin 448 = 0x1c0 -> GIO0 int idx 7 -> dsdt.dsl:43046 GSIV 0x293 -> SPI 627 -> PDC 117 -> gpio193
+ *    (= ACDResources TLMMGPIO 193, input pull-down). Wake-only; no Linux binding consumes it -> not described.
+ */
+
+/ {
+	sound {
+		compatible = "qcom,x1e80100-sndcard";
+		/* card->name -> topology qcom/x1e80100/X1P42100-ASUS-ProArt-PZ13-tplg.bin (qdsp6/topology.c:1422) */
+		model = "X1P42100-ASUS-ProArt-PZ13";
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:245-248 (2x WSA8845 + DMIC) + 3rd DMIC per
+		 * qcasd_CRD_Extension8380.inf:94; DMIC2 as x1e80100-lenovo-yoga-slim7x.dts:183 */
+		audio-routing = "SpkrLeft IN", "WSA WSA_SPK1 OUT",
+				"SpkrRight IN", "WSA WSA_SPK2 OUT",
+				"VA DMIC0", "vdd-micb",
+				"VA DMIC1", "vdd-micb",
+				"VA DMIC2", "vdd-micb";
+
+		/*
+		 * DisplayPort audio on the Type-C port 0 sink (x1-crd.dtsi:229-243). Also a diagnostic: a HW
+		 * endpoint that does not go through LPASS codec DMA, to tell a DSP-global GRAPH_START failure
+		 * from a codec-DMA one.
+		 */
+		displayport-0-dai-link {
+			link-name = "DisplayPort0 Playback";
+
+			codec {
+				sound-dai = <&mdss_dp0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:250-264 (mic array via VA macro, see header) */
+		va-dai-link {
+			link-name = "VA Capture";
+
+			codec {
+				sound-dai = <&lpass_vamacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai VA_CODEC_DMA_TX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		/* ASSUMED: from x1p42100-microsoft-sp12in.dts:266-281; swr0 = WSA SlaveInstance 0 (AUCD inf:75) */
+		wsa-dai-link {
+			link-name = "WSA Playback";
+
+			codec {
+				sound-dai = <&left_spkr>, <&right_spkr>,
+					    <&swr0 0>, <&lpass_wsamacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai WSA_CODEC_DMA_RX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+};
+
+&lpass_tlmm {
+	/* consumers: swr0 wsa_swr_active (hamoa.dtsi:4741) + VA dmic01/dmic23 (hamoa.dtsi:4709/4725) */
+	status = "okay";
+};
+
+&lpass_vamacro {
+	/* 3 mics (qcasd_CRD_Extension8380.inf:82,94) -> DMIC0..2 need dmic01 + dmic23 pin pairs;
+	 * ASSUMED: lane assignment from x1-crd.dtsi:1185 */
+	pinctrl-0 = <&dmic01_default>, <&dmic23_default>;
+	pinctrl-names = "default";
+
+	/* ExternalMicBiasNeeded=1 (qcaucd_ext_crd8380.inf:91); ACDResources.bin@0xb37 LDO1_B 1800000 uV */
+	vdd-micb-supply = <&vreg_l1b_1p8>;
+	qcom,dmic-sample-rate = <4800000>; /* ASSUMED: from x1-crd.dtsi:1189 */
+};
+
+&swr0 {
+	pinctrl-0 = <&wsa_swr_active>, <&spkr_01_sd_n_active>; /* wsa_swr_active: hamoa.dtsi:4580 default */
+	pinctrl-names = "default";
+
+	status = "okay"; /* AUCD inf:73-75 WSA on SWR instance 0; dsdt.dsl:41026 Interrupt 202 = swr0 IRQ */
+
+	/* WSA8845 left; 2 amps per qcaudminiportCRD_Extension8380.inf:44,97-98 */
+	left_spkr: speaker@0,0 {
+		compatible = "sdw20217020400"; /* ASSUMED: WSA8845 id from x1p42100-microsoft-sp12in.dts:948 */
+		reg = <0 0>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:949 */
+		/*
+		 * The single AUCD codec GPIO, init 0 (qcaucd_ext_crd8380.inf:59-62 -> dsdt.dsl:41026 GIO0 pin 204).
+		 * TLMM gpio204 is the eGPIO alias of LPASS LPI gpio12 (egpio base 192: AUCD wake pin 448 -> gpio193
+		 * = LPI 1; live /sys/kernel/debug/gpio showed "gpio204 : egpio" before Linux touched it), i.e. the same
+		 * <&lpass_tlmm 12> SD_N as x1p42100-microsoft-sp12in.dts:950 / x1-asus-zenbook-a14.dtsi:1232.
+		 * Boot #20 with <&tlmm 204> muxed as TLMM gpio: both amps enumerated but "Failed to get reset".
+		 * Boot #21 (RESET_GPIO=y, <&lpass_tlmm 12> as reset-gpios): the reset core's ad-hoc "reset.gpio.0"
+		 * auxiliary device defers forever ("reset_gpio: Could not get reset gpios": its swnode GPIO
+		 * reference does not resolve the 6e80000.pinctrl gpiochip) -> linux-next 20261014 regression.
+		 * Workaround: the legacy powerdown-gpios path (wsa884x.c wsa884x_get_reset fallback), which the
+		 * reset framework does not intercept. The driver requests it exclusively, so only this amp holds
+		 * the shared SD_N line; the right amp has no GPIO and relies on this one releasing it.
+		 */
+		powerdown-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "SpkrLeft";
+		vdd-1p8-supply = <&vreg_l15b_1p8>; /* ACDResources.bin@0x230 LDO15_B 1800000 uV */
+		vdd-io-supply = <&vreg_l12b_1p2>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:954, no PZ13 vote */
+		qcom,port-mapping = <1 2 3 7 10 13>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:955 */
+	};
+
+	/* WSA8845 right */
+	right_spkr: speaker@0,1 {
+		compatible = "sdw20217020400"; /* ASSUMED: x1p42100-microsoft-sp12in.dts:960 */
+		reg = <0 1>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:961 */
+		/* shared SD_N (sp12in.dts:950/962 share one): held by speaker@0,0 via powerdown-gpios, see above */
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "SpkrRight";
+		vdd-1p8-supply = <&vreg_l15b_1p8>; /* ACDResources.bin@0x464 LDO15_B 1800000 uV */
+		vdd-io-supply = <&vreg_l12b_1p2>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:966 */
+		qcom,port-mapping = <4 5 6 7 11 13>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:967 */
+	};
+};
+
+&lpass_tlmm {
+	/* dsdt.dsl:41026 AUCD GpioIo(Exclusive, PullNone) GIO0 pin 204 = LPI gpio12 (see &swr0); state ASSUMED: from
+	 * x1p42100-microsoft-sp12in.dts:763 (the DSDT drive 0x0640 = 16 mA is a TLMM value; LPI pins use 2 mA there) */
+	spkr_01_sd_n_active: spkr-01-sd-n-active-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low; /* qcaucd_ext_crd8380.inf:62 INITIALVALUE 0; wsa884x driver deasserts */
+	};
+};
+
+
+&swr1 {
+	/* RX SoundWire (WCD RX on siblings): no WCD codec identified in ACPI */
+	status = "disabled";
+};
+
+&swr2 {
+	/* TX SoundWire (WCD TX / mics on siblings): no codec identified in ACPI */
+	status = "disabled";
+};
+
+&swr3 {
+	/* WSA2 SoundWire: no second amp pair identified in ACPI */
+	status = "disabled";
+};
+
+/* ADSP: hosts battmgr/UCSI (pmic_glink) and audio; must be on for battery + USB-C role/orientation. */
+&remoteproc_adsp {
+	/* firmware staged at hw-dumps/firmware/qcom/x1p42100/ASUSTeK/proart-pz13/ (from Windows driver store) */
+	firmware-name = "qcom/x1p42100/ASUSTeK/proart-pz13/qcadsp8380.mbn",
+			"qcom/x1p42100/ASUSTeK/proart-pz13/adsp_dtbs.elf";
+
+	status = "okay";
+};
+
+&remoteproc_cdsp {
+	/* firmware staged at hw-dumps/firmware/qcom/x1p42100/ASUSTeK/proart-pz13/ (from Windows driver store) */
+	firmware-name = "qcom/x1p42100/ASUSTeK/proart-pz13/qccdsp8380.mbn",
+			"qcom/x1p42100/ASUSTeK/proart-pz13/cdsp_dtbs.elf";
+
+	status = "okay";
+};
+/* ======================= 04-display-usb.dtsi ======================= */
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA): eDP OLED panel, GPU/video, and the two USB4 Type-C ports.
+ * Worker 4 fragment. Regulators are defined by 01-*.dtsi; this file only references them.
+ *
+ * Ports (Windows PnP, pnp-resources.json):
+ *   connector@0 = \_SB.URS0 (QCOM0C8B) -> usb_1_ss0. NanoKVM 359F:3305 enumerates on \_SB.URS0.USB0.RHUB.PRT0.
+ *   connector@1 = \_SB.URS1 (QCOM0C8C) -> usb_1_ss1. Charger port (no host device enumerated in the dump).
+ *   There is no Device(URS2) in dsdt.dsl, so the third UCSI template slot (I2C2 = i2c1, tlmm 125) is ignored.
+ *
+ * Retimers: yes, PS8830 on both ports.
+ *   dsdt.dsl:56709-56719 \_SB.UCS0: RTM0/RTM1/RTM2 = "PS8830"
+ *   dsdt.dsl:56514 \_SB.UCS0._CRS: I2cSerialBus 0x08 @400k on \_SB.I2C4 (_CRS base 0xB8C000 = i2c3, dsdt.dsl:40467)
+ *   dsdt.dsl:56517 \_SB.UCS0._CRS: I2cSerialBus 0x08 @400k on \_SB.I2C8 (_CRS base 0xB9C000 = i2c7, dsdt.dsl:40678)
+ *   (the 0x09 entries at dsdt.dsl:56524/56528 are the PS8830 second address, not separate chips)
+ *   I2C4 and I2C8 have no other ACPI child; both are Status OK in pnp-resources.json.
+ */
+
+
+/*
+ * Parent node, compatible and orientation-gpios (121 -> index 0, 123 -> index 1) are defined by
+ * 05-stubs.dtsi (Worker 5). Connector numbering:
+ *   dsdt.dsl:56287 \_SB.UCSI.UCN0 (_ADR 0) _PLD = \_SB.UPLD.PLD0, and dsdt.dsl:55239/55253
+ *   \_SB.URS0.USB0.RHUB.PRT0/PRT1 _PLD = \_SB.UPLD.PLD0  -> connector@0 = URS0 = usb_1_ss0 (KVM port)
+ *   dsdt.dsl:56301 \_SB.UCSI.UCN1 (_ADR 1) _PLD = \_SB.UPLD.PLD1, and dsdt.dsl:55625/55639
+ *   \_SB.URS1.USB1.RHUB.PRT0/PRT1 _PLD = \_SB.UPLD.PLD1  -> connector@1 = URS1 = usb_1_ss1
+ *   UCS0 _CRS lists port 0 resources first (orientation 121, retimer on I2C4) and port 1 second
+ *   (orientation 123, retimer on I2C8), dsdt.dsl:56406-56517.
+ */
+&pmic_glink {
+	/* \_SB.URS0 (dsdt.dsl:55189): NanoKVM port */
+	connector@0 {
+		compatible = "usb-c-connector";
+		reg = <0>;
+		power-role = "dual";
+		data-role = "dual";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				pmic_glink_ss0_hs_in: endpoint {
+					remote-endpoint = <&usb_1_ss0_dwc3_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				pmic_glink_ss0_ss_in: endpoint {
+					remote-endpoint = <&retimer_ss0_ss_out>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				pmic_glink_ss0_con_sbu_in: endpoint {
+					remote-endpoint = <&retimer_ss0_con_sbu_out>;
+				};
+			};
+		};
+	};
+
+	/* \_SB.URS1 (dsdt.dsl:55575): charger port */
+	connector@1 {
+		compatible = "usb-c-connector";
+		reg = <1>;
+		power-role = "dual";
+		data-role = "dual";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				pmic_glink_ss1_hs_in: endpoint {
+					remote-endpoint = <&usb_1_ss1_dwc3_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				pmic_glink_ss1_ss_in: endpoint {
+					remote-endpoint = <&retimer_ss1_ss_out>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				pmic_glink_ss1_con_sbu_in: endpoint {
+					remote-endpoint = <&retimer_ss1_con_sbu_out>;
+				};
+			};
+		};
+	};
+};
+
+/* ---------------------------------------------------------------- display */
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	/* staged hw-dumps/firmware/qcom/x1p42100/ASUSTeK/proart-pz13/qcdxkmsucpurwa.mbn (Windows GPU0 driver) */
+	firmware-name = "qcom/x1p42100/ASUSTeK/proart-pz13/qcdxkmsucpurwa.mbn";
+};
+
+&iris {
+	/* staged hw-dumps/firmware/qcom/x1p42100/ASUSTeK/proart-pz13/qcvss8380.mbn */
+	firmware-name = "qcom/x1p42100/ASUSTeK/proart-pz13/qcvss8380.mbn";
+
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+/* DP alt mode on connector@0 (KVM video) via usb_1_ss0_qmpphy; graph edge mdss_dp0_out <-> usb_1_ss0_qmpphy_dp_in is in hamoa.dtsi */
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:1026, no PZ13 ground truth */
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+};
+
+/* DP alt mode on connector@1 via usb_1_ss1_qmpphy */
+&mdss_dp1 {
+	status = "okay";
+};
+
+&mdss_dp1_out {
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:1034, no PZ13 ground truth */
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+};
+
+/*
+ * Internal eDP panel on DPTX3: pep/_SB_GPU0.txt -> dsdt.dsl:5197-5230 \_SB.GPU0 component 0 F0 clocks
+ * disp_cc_mdss_dptx3_{pixel0,link,aux,link_intf}_clk. \_SB.GPU0.MON0 at dsdt.dsl:41892 (_ADR 0),
+ * Windows PnP DISPLAY\SDC41B0 = Samsung ATNA33AA08-0 (edid.bin).
+ */
+&mdss_dp3 {
+	/delete-property/ #sound-dai-cells;
+
+	/* pep/_SB_GPU0.txt -> dsdt.dsl:5308 \_SB.GPU0: TLMMGPIO 0x77 (gpio119) function 1 = edp0_hot (HPD) */
+	pinctrl-0 = <&edp0_hpd_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	aux-bus {
+		panel: panel {
+			/*
+			 * edid.bin: SDC41B0 "ATNA33AA08-0", 2880x1800@60, DTD0 pixel clock 329630 kHz,
+			 * h 2880+8/32/40, v 1800+38/8/10, 294x184 mm. The driver reads modes from EDID over AUX.
+			 * "samsung,atna33aa08" is NOT in samsung,atna33xc20.yaml's enum, so it would fail dt-validate;
+			 * use the bare generic compatible the binding allows. TODO(upstream): add
+			 * "samsung,atna33aa08" to the binding enum and prepend it here.
+			 */
+			compatible = "samsung,atna33xc20";
+
+			/*
+			 * pep/_SB_GPU0.txt -> dsdt.dsl:5322-5333 \_SB.GPU0 component 0 F0: PMICGPIO
+			 * IOCTL_PM_GPIO_CONFIG_DIGITAL_OUTPUT, PMIC 3, GPIO index 3 (0-based) = pmc8380_3 gpio4.
+			 * Same pin as x1p42100-asus-zenbook-a14.dts:18.
+			 */
+			enable-gpios = <&pmc8380_3_gpios 4 GPIO_ACTIVE_HIGH>;
+			/* pep/_SB_GPU0.txt -> dsdt.dsl:5294 \_SB.GPU0: TLMMGPIO 0x46 (gpio70) = vreg_edp_3p3 enable (worker 1) */
+			power-supply = <&vreg_edp_3p3>;
+
+			/*
+			 * Backlight: dsdt.dsl:42364 \_SB.GPU0._ROM PCFG XML <BacklightType>5 (eDP AUX/DPCD,
+			 * BrightnessRangeLevel0 in millinits). No PWM/backlight GPIO in pep/_SB_GPU0.txt
+			 * (only TLMM 70, TLMM 119, PMIC3 GPIO4) -> no pwm/backlight node; atna33xc20 uses DPCD.
+			 */
+
+			pinctrl-0 = <&edp_bl_en>;
+			pinctrl-names = "default";
+
+			port {
+				edp_panel_in: endpoint {
+					remote-endpoint = <&mdss_dp3_out>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_dp3_out {
+	/* ASSUMED: from x1-asus-zenbook-a14.dtsi:1068-1069, no PZ13 ground truth (link training trims to sink caps) */
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+
+	remote-endpoint = <&edp_panel_in>;
+};
+
+&mdss_dp3_phy {
+	/* pep/_SB_GPU0.txt -> dsdt.dsl:5281 \_SB.GPU0: PMICVREGVOTE LDO3_J 880000 uV */
+	vdda-phy-supply = <&vreg_l3j_0p8>;
+	/* pep/_SB_GPU0.txt -> dsdt.dsl:5265 \_SB.GPU0: PMICVREGVOTE LDO2_J 1256000 uV */
+	vdda-pll-supply = <&vreg_l2j_1p2>;
+
+	status = "okay";
+};
+
+/* edp_bl_en (pmc8380_3 gpio4, dsdt.dsl:5322) pinctrl is defined in 01-pmic.dtsi; referenced above. */
+
+/* ---------------------------------------------------------------- retimers */
+
+&i2c3 {
+	/* dsdt.dsl:56514 \_SB.UCS0._CRS: I2cSerialBus speed 400000 on \_SB.I2C4 (= i2c3) */
+	clock-frequency = <400000>;
+
+	status = "okay";
+
+	/* connector@0 (URS0, KVM port) */
+	typec-mux@8 {
+		/* dsdt.dsl:56709 \_SB.UCS0.RTM0 = "PS8830"; dsdt.dsl:56514 addr 0x08 */
+		compatible = "parade,ps8830";
+		reg = <0x08>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:831, no PZ13 ground truth (CLK3_A only listed at dsdt.dsl:4895, never voted) */
+		clocks = <&rpmhcc RPMH_RF_CLK3>;
+
+		vdd-supply = <&vreg_rtmr0_1p15>;
+		vdd33-supply = <&vreg_rtmr0_3p3>;
+		vdd33-cap-supply = <&vreg_rtmr0_3p3>;
+		vddar-supply = <&vreg_rtmr0_1p15>;
+		vddat-supply = <&vreg_rtmr0_1p15>;
+		vddio-supply = <&vreg_rtmr0_1p8>;
+
+		/*
+		 * dsdt.dsl:56424 \_SB.UCS0._CRS: GpioIo \_SB.PM01 pin 217 = port 0 reset slot. Per-port slot order is
+		 * {orient, tlmm x3, reset, 3p3, 1p15, 1p8}: port 1 = 123 | 179 178 177 | 176 186 188 175
+		 * (dsdt.dsl:56442-56473). PM01 decode: pin 208 + n = pm8550 (SID 1) GPIO(n+1), evidence
+		 * dsdt.dsl:58732 BTNS pin 213 = vol-up = pm8550 GPIO6 (x1-crd.dtsi:60) and dsdt.dsl:58736 pin 215 =
+		 * GPIO8 (live /sys/kernel/debug/gpio: gpiochip1 pmic@1 gpio8 "in high pull-up"). So 217 = GPIO10,
+		 * 218 = GPIO11 (rtmr0 3p3 enable). Polarity ASSUMED: from x1-asus-zenbook-a14.dtsi:840 (GpioIo has
+		 * none); live after probe pmic@1 gpio10 = "out high" and the PS8830 answers at 0x08/0x09.
+		 */
+		reset-gpios = <&pm8550_gpios 10 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&rtmr0_default>;
+		pinctrl-names = "default";
+
+		retimer-switch;
+		orientation-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				retimer_ss0_ss_out: endpoint {
+					remote-endpoint = <&pmic_glink_ss0_ss_in>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				retimer_ss0_ss_in: endpoint {
+					remote-endpoint = <&usb_1_ss0_qmpphy_out>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				retimer_ss0_con_sbu_out: endpoint {
+					remote-endpoint = <&pmic_glink_ss0_con_sbu_in>;
+				};
+			};
+		};
+	};
+};
+
+&i2c7 {
+	/* dsdt.dsl:56517 \_SB.UCS0._CRS: I2cSerialBus speed 400000 on \_SB.I2C8 (= i2c7) */
+	clock-frequency = <400000>;
+
+	status = "okay";
+
+	/* connector@1 (URS1, charger port) */
+	typec-mux@8 {
+		/* dsdt.dsl:56713 \_SB.UCS0.RTM1 = "PS8830"; dsdt.dsl:56517 addr 0x08 */
+		compatible = "parade,ps8830";
+		reg = <0x08>;
+
+		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:931, no PZ13 ground truth (CLK4_A only listed at dsdt.dsl:4900, never voted) */
+		clocks = <&rpmhcc RPMH_RF_CLK4>;
+
+		vdd-supply = <&vreg_rtmr1_1p15>;
+		vdd33-supply = <&vreg_rtmr1_3p3>;
+		vdd33-cap-supply = <&vreg_rtmr1_3p3>;
+		vddar-supply = <&vreg_rtmr1_1p15>;
+		vddat-supply = <&vreg_rtmr1_1p15>;
+		vddio-supply = <&vreg_rtmr1_1p8>;
+
+		/* dsdt.dsl:56460 \_SB.UCS0._CRS: GpioIo GIO0 pin 176 (port1 retimer reset, same as zenbook-a14.dtsi:940) */
+		reset-gpios = <&tlmm 176 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&rtmr1_default>;
+		pinctrl-names = "default";
+
+		retimer-switch;
+		orientation-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				retimer_ss1_ss_out: endpoint {
+					remote-endpoint = <&pmic_glink_ss1_ss_in>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				retimer_ss1_ss_in: endpoint {
+					remote-endpoint = <&usb_1_ss1_qmpphy_out>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				retimer_ss1_con_sbu_out: endpoint {
+					remote-endpoint = <&pmic_glink_ss1_con_sbu_in>;
+				};
+			};
+		};
+	};
+};
+
+&pm8550_gpios {
+	/* dsdt.dsl:56424 PM01 pin 217 (see &i2c3 typec-mux@8); pin config ASSUMED from x1-asus-zenbook-a14.dtsi:1122 */
+	rtmr0_default: rtmr0-reset-n-active-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+		input-disable;
+		output-enable;
+	};
+};
+
+&qupv3_0 {
+	/* i2c3 + i2c7 are QUP_0_SE_3 / QUP_0_SE_7 (dsdt.dsl:40467 / 40678 _STR) */
+	status = "okay";
+};
+
+&tlmm {
+	/* dsdt.dsl:56460 \_SB.UCS0._CRS GpioIo pin 176; pin config ASSUMED from x1-asus-zenbook-a14.dtsi:1399 */
+	rtmr1_default: rtmr1-reset-n-active-state {
+		pins = "gpio176";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+/* ---------------------------------------------------------------- USB */
+
+/*
+ * eUSB2 repeaters: no ACPI node; ASSUMED from x1-asus-zenbook-a14.dtsi:1198-1214 (same X1 reference design).
+ * Their rails are voted by the URS PEP blocks: LDO3_D 1800000 (both), LDO2_B 3072000 (URS0), LDO14_B 3072000 (URS1).
+ */
+&smb2360_0 {
+	status = "okay";
+};
+
+&smb2360_0_eusb2_repeater {
+	/* pep/_SB_URS0_USB0.txt -> dsdt.dsl:12360 \_SB.URS0.USB0 D0: LDO3_D 1800000 uV */
+	vdd18-supply = <&vreg_l3d_1p8>;
+	/* pep/_SB_URS0_USB0.txt -> dsdt.dsl:12402 \_SB.URS0.USB0 D0: LDO2_B 3072000 uV */
+	vdd3-supply = <&vreg_l2b_3p0>;
+};
+
+&smb2360_1 {
+	status = "okay";
+};
+
+&smb2360_1_eusb2_repeater {
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14782 \_SB.URS1.USB1 D0: LDO3_D 1800000 uV */
+	vdd18-supply = <&vreg_l3d_1p8>;
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14824 \_SB.URS1.USB1 D0: LDO14_B 3072000 uV */
+	vdd3-supply = <&vreg_l14b_3p0>;
+};
+
+&usb_1_ss0_hsphy {
+	/* pep/_SB_URS0_USB0.txt -> dsdt.dsl:12430 \_SB.URS0.USB0 D0: LDO3_J 880000 uV */
+	vdd-supply = <&vreg_l3j_0p8>;
+	/* pep/_SB_URS0_USB0.txt -> dsdt.dsl:12416 \_SB.URS0.USB0 D0: LDO2_J 1256000 uV */
+	vdda12-supply = <&vreg_l2j_1p2>;
+
+	phys = <&smb2360_0_eusb2_repeater>;
+
+	status = "okay";
+};
+
+&usb_1_ss0_qmpphy {
+	/*
+	 * pep/_SB_URS0_USB0.txt -> dsdt.dsl:12388 \_SB.URS0.USB0 D0: LDO1_J 912000 uV.
+	 * Label per the regulator contract (_stub-regulators.dtsi: vreg_l1j_0p8); zenbook-a14 calls it vreg_l1j_0p9.
+	 */
+	vdda-phy-supply = <&vreg_l1j_0p8>;
+	/* pep/_SB_URS0_USB0.txt -> dsdt.dsl:12416 \_SB.URS0.USB0 D0: LDO2_J 1256000 uV */
+	vdda-pll-supply = <&vreg_l2j_1p2>;
+
+	status = "okay";
+};
+
+&usb_1_ss0 {
+	/* KVM must enumerate without role negotiation; Windows had URS0.USB0 (host) OK, URS0.UFN0 Unknown */
+	dr_mode = "host";
+
+	/*
+	 * Phase 3 (patches/24-dwc3-qcom-dynamic-utmi-on-dp-only.patch): the ADSP puts this port into 4-lane DP alt
+	 * mode (pin assignment C, PS8830 regs 0x03/0x87, see &mdss_dp0) before dwc3 probes on about half of the
+	 * boots; the QMP combo PHY then has no USB3 PCS and the dwc3 core soft reset would wait forever for the
+	 * pipe clock. dwc3-qcom now asks the PHY (phy_validate -> -EBUSY in DP-only) before dwc3_core_probe() and
+	 * selects the UTMI clock as pipe clock only on those boots, so SuperSpeed stays available when no 4-lane
+	 * DP sink is attached. Rollback: qcom,select-utmi-as-pipe-clk; (USB2-only, 7/7 boots on kernel #44-#52).
+	 */
+
+	status = "okay";
+};
+
+&usb_1_ss0_dwc3_hs {
+	remote-endpoint = <&pmic_glink_ss0_hs_in>;
+};
+
+&usb_1_ss0_qmpphy_out {
+	remote-endpoint = <&retimer_ss0_ss_in>;
+};
+
+&usb_1_ss1_hsphy {
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14894 \_SB.URS1.USB1 D0: LDO3_J 880000 uV */
+	vdd-supply = <&vreg_l3j_0p8>;
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14838 \_SB.URS1.USB1 D0: LDO2_J 1256000 uV */
+	vdda12-supply = <&vreg_l2j_1p2>;
+
+	phys = <&smb2360_1_eusb2_repeater>;
+
+	status = "okay";
+};
+
+&usb_1_ss1_qmpphy {
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14810 \_SB.URS1.USB1 D0: LDO2_D 912000 uV */
+	vdda-phy-supply = <&vreg_l2d_0p9>;
+	/* pep/_SB_URS1_USB1.txt -> dsdt.dsl:14838 \_SB.URS1.USB1 D0: LDO2_J 1256000 uV */
+	vdda-pll-supply = <&vreg_l2j_1p2>;
+
+	status = "okay";
+};
+
+&usb_1_ss1 {
+	dr_mode = "host";
+
+	status = "okay";
+};
+
+&usb_1_ss1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_ss1_hs_in>;
+};
+
+&usb_1_ss1_qmpphy_out {
+	remote-endpoint = <&retimer_ss1_ss_in>;
+};
+
+/* ======================= 05-suspend ======================= */
+/*
+ * s2idle / RTC (Phase 2, Worker 5).
+ *
+ * Needs, outside DT (see worker-5 report):
+ *  - patches/05-qseecom-allowlist.patch: rtc@6100 defers forever because hamoa-pmics.dtsi:229
+ *    `qcom,uefi-rtc-info` makes rtc-pm8xxx.c:584-586 return -EPROBE_DEFER while !efivar_is_available(),
+ *    and efivars never appear: qcom_scm.c:2303 "qseecom: untested machine, skipping" (live dmesg
+ *    18.766741) because "asus,proart-pz13" is not in qcom_scm_qseecom_allowlist (qcom_scm.c:2227).
+ *  - CONFIG_QCOM_SPMI_ADC5_GEN3=y: temp-alarm@a00 x7 wait on io-channels <&pmk8550_vadc>
+ *    (hamoa-pmics.dtsi:425..636, qcom-spmi-temp-alarm.c:789); adc@9000 is "qcom,spmi-adc5-gen3"
+ *    (hamoa-pmics.dtsi:284) and its driver is =m in build/kernel/.config:9364 (no modules on the box).
+ *    Live: /sys/bus/platform/devices/c42d000.spmi:pmic@1:temp-alarm@a00/supplier:platform:c42d000.spmi:pmic@0:adc@9000.
+ *
+ * Wake paths already correct in the board DTS (no change): lid gpio92 -> PDC 138, EC gpio67 -> PDC 88,
+ * touchscreen gpio51 -> PDC 79 (pinctrl-x1e80100.c:1816-1819), SPMI periph irq -> PDC 1 (hamoa.dtsi:6096),
+ * rpmh-stats sram@c3f0000 enabled (hamoa.dtsi:6071) = /sys/kernel/debug/qcom_stats (qcom_stats.c:337).
+ */
+
+/*
+ * (Worker 5 proposal, REVERTED, kept for the record) let Linux own the PMK8550 RTC alarm so `rtcwake` has a wake source
+ * (with qcom,no-alarm the driver clears RTC_FEATURE_ALARM, rtc-pm8xxx.c:616-619/657).
+ * Windows routes wake timers through the ACPI TAD \_SB.PRTC (_STV/_TIV) -> \_SB.ABD (ADSP)
+ * (dsdt.dsl:817-960), which is why hamoa-pmics.dtsi:228 marks the alarm ADSP-owned. Linux never
+ * issues ABD/TAD requests, so the ADSP should not touch the alarm here. ASSUMED, no sibling does this.
+ * Alarm irq <0x0 0x62 0x1> (hamoa-pmics.dtsi:226) reaches the GIC via spmi periph_irq = PDC 1 (wakeable).
+ * Drop this node if ADSP/battery misbehaves after an RTC wake.
+ */
+/*
+ * Tested on boot #20: without qcom,no-alarm, rtc-pm8xxx fails with "error -EPERM: request_irq(150)
+ * pm8xxx_alarm_trigger" (the alarm IRQ is owned by the ADSP, hamoa-pmics.dtsi:228), so the RTC must keep
+ * the property. With it (and the qseecom allowlist patch providing efivars) the RTC probes without an alarm;
+ * rtcwake therefore has no wake source on this platform; wake s2idle from the keyboard/lid/power button.
+ */
+
+/* ---- Phase 3 fragments (live-telemetry/phase3/worker{3,4}-report.md) ---- */
+/ {
+	/* pep/_SB_PCI3.txt -> dsdt.dsl:29774 PMICGPIO pmic 3 idx 5 -> pmc8380_3 GPIO6, active-high (tested) */
+	vreg_sdx_main_3p3: regulator-sdx-main-3p3 {
+		compatible = "regulator-fixed";
+
+		regulator-name = "VREG_SDX_MAIN_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+
+		gpio = <&pmc8380_3_gpios 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&pcie3 {
+	/* moved to the port node (pwrctrl) below */
+	/delete-property/ vddpe-3v3-supply;
+};
+
+&pcie3_port0 {
+	vpcie3v3-supply = <&vreg_sdx_main_3p3>;	/* dsdt.dsl:29774, pmc8380_3 GPIO6 */
+	vpcie3v3aux-supply = <&vreg_sdx_3p3>;	/* dsdt.dsl:29758, pmc8380_3 GPIO8 */
+};
+
+&{/gpio-keys} {
+	key-pogo-wake {
+		label = "pogo-wake";
+		gpios = <&tlmm 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* bias from the gpio flag: _AEI PullUp */
+		linux,code = <KEY_WAKEUP>;
+		wakeup-source;
+		status = "disabled";
+	};
+};
+
+/* ---- Phase 6 Worker 6: cameras (OV5675 front, OV13858 rear) ---- */
+#include "pz13-camera.dtsi"

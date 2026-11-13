@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASUS ProArt PZ13 (HT5306QA): cameras (Phase 6, Worker 6).
+ *
+ * Front: OmniVision OV5675 (2-lane), rear: OmniVision OV13858 (4-lane). IR (Himax HM1092, cci0 i2c1 0x24,
+ * MCLK1, reset gpio111) has no Linux driver and is not described.
+ *
+ * Evidence (details + offsets in live-telemetry/phase6/camera-bringup.md):
+ *  - hw-dumps/camera/CAM{F,S}_RES_QRD.bin (Windows PEP power sequences), SCFG_{FRONT_D2L,REAR}_QRD.bin (I2C 0x6c/2,
+ *    chip-ID reg 0x300b = 0x5675 / 0xd855), CAMP_RES_QRD.bin (TLMM 96-98,100 func1, 101-106 func1, CCI clocks),
+ *    hw-dumps/camera/csi/C1PD.bin (Purwa MIPI-CSI PEP: only CSIPHY0 + CSIPHY4, rails LDO1_C/LDO2_C/LDO2_J/LDO3_J),
+ *    dsdt.dsl \_SB.CAMP/MPCS/VFE0 _CRS (Purwa PBUF: CSIPHY0 0xace4000 + CSIPHY4 0xacec000; IFE0/CSID0 + lite0 only).
+ *  - Upstream: Bryan O'Donoghue, "arm64: dts: qcom: Add x1e/Hamoa camera DTSI" v2 (2026-03-15, lkml 2603.1/14434):
+ *    cci0 SPI 460 / cci1 SPI 271, cci1 i2c1 = aon_cci gpio235/236, front RGB = cci1_i2c1 + MCLK4 (gpio100 cam_aon)
+ *    + reset gpio237 + CSIPHY4 (CRD, T14s, Slim 7x).
+ *
+ * Purwa (X1P42100) has no IFE1/CSID1 (camcc-x1p42100.c has no CAM_CC_IFE_1_* clocks or IFE_1 GDSC; VFE0 PBUF drops
+ * SPI 466/467), so CAMSS uses "qcom,x1p42100-camss" (patches/28-camss-x1p42100.patch: x1e80100 data trimmed to
+ * CSID0 + IFE0). The node is the x1e80100 binding example minus the IFE1 entries.
+ *
+ * FLIP POINTS (see the table in camera-bringup.md):
+ *  - CSIPHY per sensor: rear = camss port@0 (CSIPHY0), front = port@3 (CSIPHY4). Swap = exchange the two
+ *    remote-endpoint phandles below (camss_port0_ep <-> camss_port3_ep) and the data-lanes.
+ *  - CCI bus per sensor: front = cci1_i2c1 (aon_cci, matches Windows TLMM 235/236), rear = cci0_i2c0 (ASSUMED;
+ *    alternative cci1_i2c0 gpio105/106): move the "rear_cam" node into &cci1_i2c0.
+ */
+
+/ {
+	/*
+	 * ASSUMED: OV5675 DVDD 1.2 V has no PMIC vote in CAMF_RES_QRD (only LDO3_M 1.8 V + LDO5_B 3.0 V): either the
+	 * sensor's internal DVDD regulator or a discrete LDO behind TLMM gpio6, which the Windows sequence drives high at
+	 * camera power-up. gpio6 is also \_SB.USB3's eUSB3 repeater reset (dsdt.dsl:55987, eusb3_repeater above) and the
+	 * ptn3222 driver already holds it high, so it is NOT claimed here. Placeholder to satisfy the ovti,ov5675 binding.
+	 */
+	vreg_cam_front_dvdd: regulator-cam-front-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_cam_front_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		vin-supply = <&vreg_vph_pwr>;
+	};
+};
+
+&apps_rsc {
+	/*
+	 * PM8010 "M" (SPMI SID 0xc, hamoa-pmics.dtsi pm8010; cmd-db on the box lists ldom1..ldom7). Voltages = the
+	 * Windows votes (min = max). Parent supplies ASSUMED from the upstream x1-crd/T14s pm8010 patches
+	 * (l1-l2 <- s5j, l3-l4 <- s4c, l7 <- bob1); l5 <- bob1 and l6 <- s4c ASSUMED by output voltage.
+	 */
+	regulators-8 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "m";
+
+		vdd-l1-l2-supply = <&vreg_s5j_1p2>;
+		vdd-l3-l4-supply = <&vreg_s4c_1p8>;
+		vdd-l5-supply = <&vreg_bob1>;
+		vdd-l6-supply = <&vreg_s4c_1p8>;
+		vdd-l7-supply = <&vreg_bob1>;
+
+		/* CAMI_RES_QRD LDO1_M 1200000 (IR DVDD; no consumer) */
+		vreg_l1m_1p2: ldo1 {
+			regulator-name = "vreg_l1m_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* CAMS_RES_QRD LDO2_M 1200000: rear DVDD */
+		vreg_l2m_1p2: ldo2 {
+			regulator-name = "vreg_l2m_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* CAMF_RES_QRD LDO3_M 1800000: front DOVDD (CRD uses l3m for the same aon front sensor) */
+		vreg_l3m_1p8: ldo3 {
+			regulator-name = "vreg_l3m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * CAMS_RES_QRD LDO4_M 1800000 + CAMI_RES_QRD LDO4_M 1808000: shared by rear and IR, both on CCI0.
+		 * ASSUMED CCI0 pull-up / shared I/O rail -> always-on (no consumer binding exists for it).
+		 * ponytail: always-on costs the LDO's quiescent current; drop it once the rear probes without it.
+		 */
+		vreg_l4m_1p8: ldo4 {
+			regulator-name = "vreg_l4m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		/* CAMS_RES_QRD LDO5_M 2800000: rear VCM/AF (rear_vcm, dw9714) */
+		vreg_l5m_2p8: ldo5 {
+			regulator-name = "vreg_l5m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* CAMS_RES_QRD LDO6_M 1800000: rear DOVDD (ASSUMED; LDO4_M is the other 1.8 V candidate) */
+		vreg_l6m_1p8: ldo6 {
+			regulator-name = "vreg_l6m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* CAMI_RES_QRD LDO7_M 2800000 (IR AVDD; no consumer) */
+		vreg_l7m_2p8: ldo7 {
+			regulator-name = "vreg_l7m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/*
+ * LDO5_B 3.0 V is voted by all three cameras (CAMF/CAMS/CAMI_RES_QRD); it is the front AVDD (front has no other
+ * >= 2.8 V rail). ASSUMED also needed while only the rear streams -> always-on.
+ * ponytail: always-on until the rear is proven without it; then drop this override.
+ */
+&vreg_l5b_3p0 {
+	regulator-always-on;
+};
+
+&soc {
+	camss: isp@acb7000 {
+		/* see the header: x1e80100 binding minus IFE1/CSID1 (absent on Purwa) */
+		compatible = "qcom,x1p42100-camss";
+
+		reg = <0 0x0acb7000 0 0x2000>,
+		      <0 0x0acbb000 0 0x2000>,
+		      <0 0x0acc6000 0 0x1000>,
+		      <0 0x0acca000 0 0x1000>,
+		      <0 0x0acb6000 0 0x1000>,
+		      <0 0x0ace4000 0 0x2000>,
+		      <0 0x0ace6000 0 0x2000>,
+		      <0 0x0ace8000 0 0x2000>,
+		      <0 0x0acec000 0 0x4000>,
+		      <0 0x0acf6000 0 0x1000>,
+		      <0 0x0acf7000 0 0x1000>,
+		      <0 0x0acf8000 0 0x1000>,
+		      <0 0x0ac62000 0 0x4000>,
+		      <0 0x0acc7000 0 0x2000>,
+		      <0 0x0accb000 0 0x2000>;
+		reg-names = "csid0",
+			    "csid2",
+			    "csid_lite0",
+			    "csid_lite1",
+			    "csid_wrapper",
+			    "csiphy0",
+			    "csiphy1",
+			    "csiphy2",
+			    "csiphy4",
+			    "csitpg0",
+			    "csitpg1",
+			    "csitpg2",
+			    "vfe0",
+			    "vfe_lite0",
+			    "vfe_lite1";
+
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
+			 <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_CORE_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_CPHY_RX_CLK_SRC>,
+			 <&camcc CAM_CC_CSID_CLK>,
+			 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
+			 <&camcc CAM_CC_CSIPHY0_CLK>,
+			 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY1_CLK>,
+			 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY2_CLK>,
+			 <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY4_CLK>,
+			 <&camcc CAM_CC_CSI4PHYTIMER_CLK>,
+			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+			 <&camcc CAM_CC_IFE_0_CLK>,
+			 <&camcc CAM_CC_IFE_0_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>;
+		clock-names = "camnoc_nrt_axi",
+			      "camnoc_rt_axi",
+			      "core_ahb",
+			      "cpas_ahb",
+			      "cpas_fast_ahb",
+			      "cpas_vfe0",
+			      "cpas_vfe_lite",
+			      "cphy_rx_clk_src",
+			      "csid",
+			      "csid_csiphy_rx",
+			      "csiphy0",
+			      "csiphy0_timer",
+			      "csiphy1",
+			      "csiphy1_timer",
+			      "csiphy2",
+			      "csiphy2_timer",
+			      "csiphy4",
+			      "csiphy4_timer",
+			      "gcc_axi_hf",
+			      "gcc_axi_sf",
+			      "vfe0",
+			      "vfe0_fast_ahb",
+			      "vfe_lite",
+			      "vfe_lite_ahb",
+			      "vfe_lite_cphy_rx",
+			      "vfe_lite_csid";
+
+		/* csid0 464 / csid_lite0 468 / vfe0 465 / vfe_lite0 469 / csiphy0 477 / csiphy4 122: dsdt VFE0+MPCS PBUF */
+		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 431 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 359 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 360 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "csid0",
+				  "csid2",
+				  "csid_lite0",
+				  "csid_lite1",
+				  "csiphy0",
+				  "csiphy1",
+				  "csiphy2",
+				  "csiphy4",
+				  "vfe0",
+				  "vfe_lite0",
+				  "vfe_lite1";
+
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+				<&mmss_noc MASTER_CAMNOC_HF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&mmss_noc MASTER_CAMNOC_ICP QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "ahb",
+				     "hf_mnoc",
+				     "sf_mnoc",
+				     "sf_icp_mnoc";
+
+		/* ASSUMED: Hamoa SIDs (binding example / upstream hamoa.dtsi patch); no Purwa IORT dump */
+		iommus = <&apps_smmu 0x800 0x60>,
+			 <&apps_smmu 0x820 0x60>,
+			 <&apps_smmu 0x840 0x60>,
+			 <&apps_smmu 0x860 0x60>,
+			 <&apps_smmu 0x18a0 0x0>;
+
+		power-domains = <&camcc CAM_CC_IFE_0_GDSC>,
+				<&camcc CAM_CC_TITAN_TOP_GDSC>;
+		power-domain-names = "ife0",
+				     "top";
+
+		/* hw-dumps/camera/csi/C1PD.bin: LDO2_C 880000 + LDO1_C 1200000 (+ LDO3_J/LDO2_J, already on for PCIe/USB) */
+		vdd-csiphy-0p8-supply = <&vreg_l2c_0p8>;
+		vdd-csiphy-1p2-supply = <&vreg_l1c_1p2>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* port@N = csiphy index in the driver: 0 -> CSIPHY0, 3 -> CSIPHY4 (port@1/2 = CSIPHY1/2: absent on Purwa) */
+			port@0 {
+				reg = <0>;
+
+				camss_port0_ep: endpoint {
+					clock-lanes = <7>;
+					data-lanes = <0 1 2 3>;
+					remote-endpoint = <&rear_cam_ep>;
+				};
+			};
+
+			port@3 {
+				reg = <3>;
+
+				camss_port3_ep: endpoint {
+					clock-lanes = <7>;
+					data-lanes = <0 1>;
+					remote-endpoint = <&front_cam_ep>;
+				};
+			};
+		};
+	};
+
+	cci0: cci@ac15000 {
+		compatible = "qcom,x1e80100-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac15000 0 0x1000>;
+		interrupts = <GIC_SPI 460 IRQ_TYPE_EDGE_RISING>; /* CAMP _CRS GSIV 492 */
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK>;
+		clock-names = "camnoc_axi",
+			      "cpas_ahb",
+			      "cci";
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		pinctrl-0 = <&cci0_default>;
+		pinctrl-1 = <&cci0_sleep>;
+		pinctrl-names = "default", "sleep";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cci0_i2c0: i2c-bus@0 {
+			reg = <0>;
+			/*
+			 * 400 kHz (was 1 MHz): the DW9714P VCM and the module EEPROM share this bus; Windows drives the VCM in
+			 * I2C FAST mode (com.qti.sensormodule.ov13858.bin actuatorDriver i2cFrequencyMode = 1 @0x14996).
+			 */
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/*
+			 * Rear OV13858. SCFG_REAR_QRD.bin: 8-bit addr 0x6c -> 0x36. Bus ASSUMED (cci0 i2c0, gpio101/102);
+			 * alternative: cci1_i2c0 (gpio105/106).
+			 */
+			rear_cam: camera@36 {
+				compatible = "ovti,ov13858";
+				reg = <0x36>;
+
+				/* CAMS_RES_QRD: TLMM 109 low, rails, MCLK0, +5 ms, 109 high */
+				reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_rear_default>;
+				pinctrl-names = "default";
+
+				clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				/* Windows runs MCLK0 at 24 MHz; the driver only accepts 19.2 MHz */
+				assigned-clock-rates = <19200000>;
+
+				orientation = <1>; /* MEDIA_ORIENTATION_BACK */
+				/*
+				 * Windows: no _PLD and no rotation registry key; the module blob's readout (mode 0 0x3820=0xa8,
+				 * 0x3821=0x00) equals ov13858.c, and the Linux frames are upright.
+				 */
+				rotation = <0>;
+				lens-focus = <&rear_vcm>;
+
+				avdd-supply = <&vreg_l7b_2p8>;
+				dovdd-supply = <&vreg_l6m_1p8>;
+				dvdd-supply = <&vreg_l2m_1p2>;
+
+				port {
+					rear_cam_ep: endpoint {
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <540000000 270000000>;
+						remote-endpoint = <&camss_port0_ep>;
+					};
+				};
+			};
+
+			/*
+			 * Rear VCM. com.qti.sensormodule.ov13858.bin actuatorDriver (@0x14978): actuatorName "dw9714p",
+			 * slaveAddress 0x18 (8-bit) -> 0x0c, 10-bit DAC, power = VAF only (configType 4, 1 ms).
+			 * VAF = LDO5_M 2.8 V (CAMS_RES_QRD). Windows switches the part to register (SAC) mode
+			 * (0xED 0xAB, 0x02, 0x06=0x84, 0x07, 0x08) and writes the DAC to reg 0x03; dw9714.c uses the
+			 * DW9714 direct 2-byte mode, ASSUMED to be the DW9714P power-on default (0xED 0xAB is the
+			 * mode-switch command, same form as the DW9714 0xEC 0xA3 one).
+			 */
+			rear_vcm: camera-lens@c {
+				compatible = "dongwoon,dw9714";
+				reg = <0x0c>;
+				vcc-supply = <&vreg_l5m_2p8>;
+			};
+
+			/*
+			 * Rear module OTP: com.qti.sensormodule.ov13858.bin EEPROMDriverData (@0x149fe): "m24c64c_ov13858",
+			 * slaveAddress 0xa0 -> 0x50, read 0x2000 B from 0x0000 with 16-bit addressing (ST M24C64,
+			 * 64 Kbit): AF, AWB and LSC calibration. read-only: never write the factory calibration.
+			 * vcc = VIO (ASSUMED; Windows powers VIO/VAF/VANA/VDIG for the read).
+			 */
+			eeprom@50 {
+				compatible = "st,24c64", "atmel,24c64";
+				reg = <0x50>;
+				pagesize = <32>;
+				read-only;
+				vcc-supply = <&vreg_l6m_1p8>;
+			};
+		};
+
+		cci0_i2c1: i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/* IR Himax HM1092 @ 0x24 (SCFG_AUX_QRD 0x48 >> 1): no Linux driver */
+		};
+	};
+
+	cci1: cci@ac16000 {
+		compatible = "qcom,x1e80100-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac16000 0 0x1000>;
+		/* CAMP _CRS GSIV 303; upstream hamoa cci1 = SPI 271 (the brief's 459 = GSIV 491 is not cci1) */
+		interrupts = <GIC_SPI 271 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_1_CLK>;
+		clock-names = "camnoc_axi",
+			      "cpas_ahb",
+			      "cci";
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		pinctrl-0 = <&cci1_default>;
+		pinctrl-1 = <&cci1_sleep>;
+		pinctrl-names = "default", "sleep";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cci1_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		cci1_i2c1: i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* Front OV5675 on aon_cci (CAMF_RES_QRD TLMM 235/236 func1). SCFG_FRONT_D2L_QRD: 0x6c -> 0x36 */
+			front_cam: camera@36 {
+				compatible = "ovti,ov5675";
+				reg = <0x36>;
+
+				/* CAMF_RES_QRD: TLMM 237 (EGPIO) low, rails, 237 high, MCLK4 (same pin as CRD/T14s) */
+				reset-gpios = <&tlmm 237 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_front_default>;
+				pinctrl-names = "default";
+
+				clocks = <&camcc CAM_CC_MCLK4_CLK>;
+				assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+				/* Windows runs MCLK4 at 24 MHz; ov5675.c only supports 19.2 MHz */
+				assigned-clock-rates = <19200000>;
+
+				orientation = <0>; /* MEDIA_ORIENTATION_FRONT */
+				/* as the rear: Windows readout 0x3820=0x88/0x3821=0x01 = ov5675.c, frames upright */
+				rotation = <0>;
+
+				avdd-supply = <&vreg_l5b_3p0>;
+				dovdd-supply = <&vreg_l3m_1p8>;
+				dvdd-supply = <&vreg_cam_front_dvdd>;
+
+				port {
+					front_cam_ep: endpoint {
+						data-lanes = <1 2>;
+						link-frequencies = /bits/ 64 <450000000>;
+						remote-endpoint = <&camss_port3_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&tlmm {
+	/* pins/functions: CAMP_RES_QRD TLMM 101-106 func1, CAMF 235/236 func1; bias/drive from the upstream hamoa patch */
+	cci0_default: cci0-default-state {
+		cci0-i2c0-default-pins {
+			pins = "gpio101", "gpio102";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		cci0-i2c1-default-pins {
+			pins = "gpio103", "gpio104";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	cci0_sleep: cci0-sleep-state {
+		cci0-i2c0-sleep-pins {
+			pins = "gpio101", "gpio102";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		cci0-i2c1-sleep-pins {
+			pins = "gpio103", "gpio104";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+
+	cci1_default: cci1-default-state {
+		cci1-i2c0-default-pins {
+			pins = "gpio105", "gpio106";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		cci1-i2c1-default-pins {
+			pins = "gpio235", "gpio236";
+			function = "aon_cci";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	cci1_sleep: cci1-sleep-state {
+		cci1-i2c0-sleep-pins {
+			pins = "gpio105", "gpio106";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		cci1-i2c1-sleep-pins {
+			pins = "gpio235", "gpio236";
+			function = "aon_cci";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+
+	/* CAMP_RES_QRD TLMM 96 func1 = cam_mclk (MCLK0); CAMS_RES_QRD TLMM 109 = reset (output) */
+	cam_rear_default: cam-rear-default-state {
+		mclk-pins {
+			pins = "gpio96";
+			function = "cam_mclk";
+			drive-strength = <16>; /* ASSUMED: as the upstream cam_aon MCLK pin */
+			bias-disable;
+		};
+
+		reset-n-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	/* CAMP_RES_QRD TLMM 100 func1 = cam_aon (MCLK4); TLMM 237 = reset; same as upstream CRD/T14s cam_rgb_default */
+	cam_front_default: cam-front-default-state {
+		mclk-pins {
+			pins = "gpio100";
+			function = "cam_aon";
+			drive-strength = <16>;
+			bias-disable;
+		};
+
+		reset-n-pins {
+			pins = "gpio237";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};

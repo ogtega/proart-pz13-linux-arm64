@@ -1,0 +1,12 @@
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1397,7 +1397,8 @@ static const struct qcom_pas_data x1e80100_cdsp_resource = {
+ 	.pas_id = 18,
+ 	.dtb_pas_id = 0x25,
+ 	.minidump_id = 7,
+-	.auto_boot = true,
++	/* Started by pz13-cdsp-start.service once the ADSP runs: an early start asserts. */
++	.auto_boot = false,
+ 	.proxy_pd_names = (char*[]){
+ 		"cx",
+ 		"mxc",

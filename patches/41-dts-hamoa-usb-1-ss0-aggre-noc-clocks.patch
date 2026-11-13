@@ -1,0 +1,46 @@
+Subject: [PATCH] arm64: dts: qcom: hamoa: give usb_1_ss0 the aggre NoC AXI clocks
+
+usb_1_ss0 (a600000) is the only USB controller on hamoa that does not hold
+GCC_AGGRE_NOC_USB_NORTH_AXI_CLK / GCC_AGGRE_NOC_USB_SOUTH_AXI_CLK, although
+its master (USB3_0) sits on usb_south_anoc like the others. On the ASUS
+ProArt PZ13 the only other holder is the multiport controller (a400000):
+when it is unbound or runtime-suspended, a600000's xHC dies ("HC died",
+system suspend aborts with -22).
+
+Keep the existing ANOC AHB clocks (nothing else on hamoa holds them) and
+add the two AXI clocks; dwc3-qcom takes all clocks with
+devm_clk_bulk_get_all(). Not binding-clean (11 clocks) — for upstream the
+north/south entries should probably be replaced instead.
+
+diff --git a/arch/arm64/boot/dts/qcom/hamoa.dtsi b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+index 48f47aa6b..92947a940 100644
+--- a/arch/arm64/boot/dts/qcom/hamoa.dtsi
++++ b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+@@ -5263,7 +5263,15 @@ usb_1_ss0: usb@a600000 {
+ 				 <&gcc GCC_AGGRE_USB_NOC_AXI_CLK>,
+ 				 <&gcc GCC_CFG_NOC_USB_ANOC_NORTH_AHB_CLK>,
+ 				 <&gcc GCC_CFG_NOC_USB_ANOC_SOUTH_AHB_CLK>,
+-				 <&gcc GCC_SYS_NOC_USB_AXI_CLK>;
++				 <&gcc GCC_SYS_NOC_USB_AXI_CLK>,
++				 /*
++				  * The USB3_0 master sits on usb_south_anoc like the
++				  * other controllers, which all hold the aggre NoC AXI
++				  * clocks; without them a600000's xHC loses its bus
++				  * when a400000 gates them (suspend -22, "HC died").
++				  */
++				 <&gcc GCC_AGGRE_NOC_USB_NORTH_AXI_CLK>,
++				 <&gcc GCC_AGGRE_NOC_USB_SOUTH_AXI_CLK>;
+ 			clock-names = "cfg_noc",
+ 				      "core",
+ 				      "iface",
+@@ -5272,7 +5280,9 @@ usb_1_ss0: usb@a600000 {
+ 				      "noc_aggr",
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south",
+-				      "noc_sys";
++				      "noc_sys",
++				      "noc_aggr_north_axi",
++				      "noc_aggr_south_axi";
+ 
+ 			assigned-clocks = <&gcc GCC_USB30_PRIM_MOCK_UTMI_CLK>,
+ 					  <&gcc GCC_USB30_PRIM_MASTER_CLK>;
