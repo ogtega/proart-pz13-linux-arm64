@@ -11,11 +11,17 @@ machine dumps, user data, and bootable binaries are not included.
 
 ## Current status
 
-The latest hardware campaign was completed on **October 22, 2026**. Image85 with
+The recorded suspend campaign was completed on **October 22, 2026**. Image85 with
 the p11 device tree completed six real sleep/wake cycles across three fresh
 boots with Wake-on-Wi-Fi disabled. Power-button and touchpad wake were observed.
 Wi-Fi wake remains unreliable, and a separate intermittent suspend-entry reset
 has not been explained. See the [status and validation limits](docs/status.md).
+
+A fresh public-source build booted on **November 14, 2026**, but an unattended
+suspend attempt ended in an unexpected restart to the preserved fallback.
+Revision 2 fixes missing Snap file capabilities and early Bluetooth firmware
+loading in the local installation. Its test boot blocks sleep; it does not
+establish suspend reliability or complete Ubuntu Snap compatibility.
 
 | Area | Bring-up status |
 | --- | --- |

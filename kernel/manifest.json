@@ -7,14 +7,15 @@
   "config_changes": [
     "Development local version",
     "No embedded private initramfs",
-    "No bundled/embedded firmware"
+    "No bundled/embedded firmware",
+    "SquashFS extended attributes for distribution file capabilities"
   ],
   "sha256": {
     "kernel/COPYING": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
-    "kernel/config.pz13": "97ffba330733d8db352c6afe53dd229358d4160332c7104550812eafb875ef45",
+    "kernel/config.pz13": "0c009a2072bd14fffebbefcd16d3e93cdf92eda370d7ec845375687dcda612e5",
     "kernel/dts/pz13-camera.dtsi": "d3883761b77790fe923fa580dbbaab23f11286180c59ad94b475a3e5ea58c003",
     "kernel/dts/x1p42100-asus-proart-pz13.dts": "3e5aee2d68a73326f0ea1685d0366b98d16e1b68e45fe596ff9ad54cf291ca23",
-    "kernel/patches/pz13-next-20261014.patch": "c4fbf96934db8455ea58e9b63d74f4edf4f0baf6f232d90a38bd0e8b244455b1",
+    "kernel/patches/pz13-next-20261014.patch": "a4b5f95813aad9268b2c47bcf47ec3ba5e7d41e7b9f81dad80ca094553deb527",
     "kernel/patches/series": "de3bfe97a8683d5d8e31fbd4200add163b08f01a9e20d5e1b98fd79a83bd2b4a"
   }
 }

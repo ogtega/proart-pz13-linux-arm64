@@ -12,11 +12,17 @@ dpm_resume. Make the queue freezable so the recovery runs after thaw.
 The non-WoW resume path does not depend on reset_work (it waits on
 restart_work from ab->workqueue, which stays non-freezable).
 
+Do not retain the legacy helper's WQ_MEM_RECLAIM flag: reset_work is queued
+only by the MHI crash callback, and its power-down path flushes the
+non-reclaim mhi_hiprio_wq. Retaining the flag after removing the legacy
+helper violates the workqueue dependency check and produces a warning
+during recovery. Keep ordering and freezing without claiming reclaim safety.
+
 diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
-index 25987bc58..861fc4c91 100644
+index 25987bc58..fbfffbaa3 100644
 --- a/drivers/net/wireless/ath/ath12k/core.c
 +++ b/drivers/net/wireless/ath/ath12k/core.c
-@@ -2312,7 +2312,13 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
+@@ -2312,7 +2312,15 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
  	if (!ab->workqueue)
  		goto err_sc_free;
  
@@ -25,9 +31,11 @@ index 25987bc58..861fc4c91 100644
 +	 * Only carries reset_work. Freezable so a firmware crash seen during
 +	 * system suspend/resume (MHI IRQs are NO_SUSPEND) is recovered after
 +	 * thaw, not by power-cycling the target mid-transition.
++	 * Reset is not a memory reclaim path and waits on MHI's non-reclaim
++	 * workqueue, so this queue must not advertise WQ_MEM_RECLAIM.
 +	 */
 +	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
-+						    WQ_FREEZABLE | WQ_MEM_RECLAIM);
++						    WQ_FREEZABLE);
  	if (!ab->workqueue_aux)
  		goto err_free_wq;
  

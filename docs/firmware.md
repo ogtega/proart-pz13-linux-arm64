@@ -18,6 +18,23 @@ laptop's calibration data merely because it uses the same SoC. Obtain files
 through their respective distributors and retain their notices. Raw OEM driver
 packages, calibration dumps, and activation data do not belong in this repository.
 
+Include firmware needed before the root filesystem is mounted in the generated
+initramfs. The November 14 test initially missed Bluetooth's
+`qca/hmtbtfw20.tlv` and board-specific `qca/hmtnv20.b112`; explicitly including
+both fixed the early lookup failure. Verify the generated archive as well as
+the files installed on the root filesystem.
+
+Ubuntu Snap integration needs more than an enabled AppArmor configuration.
+`CONFIG_SQUASHFS_XATTR=y` provides the file capabilities required by Snap's
+launcher and is enabled in the public config. The pinned upstream kernel lacks
+the AppArmor `.notify` interface used for interactive prompting; Ubuntu carries
+an additional [notification implementation](https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/resolute/tree/security/apparmor/notify.c).
+[Snap 2.77.1's feature detector](https://github.com/canonical/snapd/blob/2.77.1/sandbox/apparmor/apparmor.go)
+also expects the legacy `network` feature name and reports partial support with
+this kernel's versioned network features. These need compatible kernel/userspace
+integration and confinement tests; disabling AppArmor or changing feature labels
+does not establish a working security boundary.
+
 The tested installation also had sensor services, a sensor proxy, audio UCM/
 recovery integration, keyboard/tablet-mode helpers, and a Wi-Fi recovery service.
 These are not a packaged distribution here. The CDSP startup helper in

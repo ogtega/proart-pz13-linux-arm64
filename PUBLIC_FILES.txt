@@ -6,6 +6,7 @@ LICENSE
 LICENSE.md
 LICENSES/BSD-3-Clause.txt
 LICENSES/GPL-2.0.txt
+LICENSES/LGPL-2.1.txt
 PUBLIC_FILES.txt
 README.md
 containers/kernel-build.Dockerfile
@@ -34,5 +35,6 @@ patches/README.md
 scripts/check-public-tree.py
 tests/test_public_tree.py
 userspace/README.md
+userspace/pipewire-1.6.2-ucm-busy-retry.patch
 userspace/pz13-cdsp-start.service
 userspace/pz13-cdsp-start.sh

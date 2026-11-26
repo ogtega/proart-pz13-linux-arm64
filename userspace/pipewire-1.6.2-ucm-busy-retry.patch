@@ -1,0 +1,110 @@
+Subject: [PATCH] alsa: retry transiently busy UCM profile probes
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+Two session managers can pass the ALSA availability check before either
+opens a PCM. A transient EBUSY then discards an otherwise supported UCM
+profile. Preserve the ALSA error and retry the whole profile after closing
+all probe PCMs, with at most five 100 ms waits. Other errors still fail
+immediately. Free the previous ELD mixer name when probing a mapping again.
+
+This is a candidate for PipeWire 1.6.2, separate from the kernel patch series.
+See userspace/README.md for provenance, validation and remaining limits.
+
+--- a/spa/plugins/alsa/acp/alsa-util.c
++++ b/spa/plugins/alsa/acp/alsa-util.c
+@@ -771,6 +771,7 @@
+             pa_log("Device %s has %u channels, but PulseAudio supports only %u channels. Unable to use the device.",
+                    d, ss->channels, PA_CHANNELS_MAX);
+             pa_alsa_close(&pcm_handle);
++            err = -EINVAL;
+             goto fail;
+         }
+ 
+@@ -787,6 +788,8 @@
+ 
+ fail:
+     pa_xfree(d);
++
++    errno = -err;
+ 
+     return NULL;
+ }
+--- a/spa/plugins/alsa/acp/alsa-util.h
++++ b/spa/plugins/alsa/acp/alsa-util.h
+@@ -86,7 +86,7 @@
+         unsigned int **query_supported_rates,         /* modified at return */
+         pa_alsa_mapping *mapping);
+ 
+-/* Opens the explicit ALSA device */
++/* Opens the explicit ALSA device; sets errno on failure. */
+ snd_pcm_t *pa_alsa_open_by_device_string(
+         const char *dir,
+         char **dev,                       /* modified at return */
+--- a/spa/plugins/alsa/acp/alsa-ucm.c
++++ b/spa/plugins/alsa/acp/alsa-ucm.c
+@@ -25,6 +25,7 @@
+ #include <ctype.h>
+ #include <sys/types.h>
+ #include <limits.h>
++#include <time.h>
+ #include <alsa/asoundlib.h>
+ 
+ #ifdef HAVE_VALGRIND_MEMCHECK_H
+@@ -2396,6 +2397,7 @@
+     mdev = pa_sprintf_malloc("%shw:%i", alib_prefix ? alib_prefix : "", pcm_card);
+     if (mdev == NULL)
+         return;
++    pa_xfree(dev->eld_mixer_device_name);
+     dev->eld_mixer_device_name = mdev;
+     dev->eld_device = pcm_device;
+ }
+@@ -2564,6 +2566,9 @@
+     uint32_t idx;
+ 
+     PA_HASHMAP_FOREACH(p, ps->profiles, state) {
++        unsigned int retries = 0;
++        int error;
++
+         pa_log_info("Probing profile %s", p->name);
+ 
+         /* change verb */
+@@ -2576,6 +2581,9 @@
+             continue;
+         }
+ 
++retry:
++        p->supported = true;
++        error = 0;
+         PA_IDXSET_FOREACH(m, p->output_mappings, idx) {
+             if (PA_UCM_IS_MODIFIER_MAPPING(m)) {
+                 /* Skip jack probing on modifier PCMs since we expect this to
+@@ -2588,6 +2596,7 @@
+ 
+             m->output_pcm = mapping_open_pcm(ucm, m, SND_PCM_STREAM_PLAYBACK, false);
+             if (!m->output_pcm) {
++                error = errno;
+                 pa_log_info("Profile '%s' mapping '%s': output PCM open failed",
+                             p->name, m->name);
+                 p->supported = false;
+@@ -2608,6 +2617,7 @@
+ 
+                 m->input_pcm = mapping_open_pcm(ucm, m, SND_PCM_STREAM_CAPTURE, false);
+                 if (!m->input_pcm) {
++                    error = errno;
+                     pa_log_info("Profile '%s' mapping '%s': input PCM open failed",
+                                 p->name, m->name);
+                     p->supported = false;
+@@ -2618,6 +2628,13 @@
+ 
+         if (!p->supported) {
+             profile_finalize_probing(p);
++            /* Release every PCM before waiting for another process's probe. */
++            if (error == EBUSY && retries++ < 5) {
++                const struct timespec delay = { .tv_nsec = 100000000 };
++                pa_log_info("Profile %s busy; retrying probe (%u/5)", p->name, retries);
++                nanosleep(&delay, NULL);
++                goto retry;
++            }
+             pa_log_info("Profile %s not supported", p->name);
+             continue;
+         }
