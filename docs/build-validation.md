@@ -125,3 +125,123 @@ back to 5 GHz after a 6 GHz authentication timeout. The temporary frequency
 restriction from revision 2 was not carried into this boot. Firmware recovery
 and suspend remain unvalidated on revision 3. Earlier boot artifacts remain
 unchanged, and Image74 remains the persistent default after this one-time boot.
+
+#### Starting on the first player request
+
+**December 23, FIVE1222, charging at the greeter.** In the previous
+private graph the first player waited for 38 voltage/current packets
+before asking to play. Removed that wait. Started the physical owner
+only after a real player selected the private speaker sink. The timer
+starts when WirePlumber creates the request, before posting it, with
+the isolated session and observer already running. It ends at the
+completed write of the first block containing nonzero samples.
+Acoustic onset and application launch time were not measured.
+
+The [diagnostic policy](../userspace/pz13-prime.lua) now accepts
+one matching `pz13.starting` acknowledgement within the original
+400 ms. It allows 800 ms total for this request. Only the subsequent
+armed reply can link silence. The [post-mixer check](../userspace/pz13-paired.c)
+requires aligned history, fresh readings, both coil meters caught up
+and at least 100 ms on both feeds. The private writer checked the
+playback position and completed the silent transfer before allowing
+the observer to announce readiness. The 7.5 ms receipt limit,
+80-packet clock estimate, 24 playback edges and heat handoff still
+apply. The meter and clock checks overlap. This test kept the
+22 ms lead on each player and started the output fade at 112 ms
+into rendering instead of 144 ms. The peak stayed capped at 96
+counts with the existing per-channel energy limit.
+
+| Session | Claim (ms) | ALSA Start (ms) | Baseline (ms) | Ready announcement (ms) | First nonzero write (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silence | 40 | 111 | 452 | 572 | — |
+| Silence reopened | 40 | 99 | 437 | 559 | — |
+| Quiet music | 38 | 154 | 495 | 614 | 662 |
+| Quiet music reopened | 35 | 94 | 432 | 550 | 597 |
+
+All times are cumulative from the request. The claim time includes
+notification of the owner. Ready is the time just before calling
+`pw-metadata`. Every baseline finished after the old deadline. All
+four graphs reached readiness at block 19 instead of waiting for 24.
+The first music writes were 508 and 504 ms after ALSA Start. The
+earlier 544 and 533 ms observations used that same later origin.
+These small trials changed several things together and cannot
+attribute all the difference to the earlier release.
+
+Both music runs wrote all 213 blocks. The three voltage checks on
+each side matched the predicted position exactly on the first open
+and one 8 kHz sample late on the second. The second open restored
+both estimates exactly and withheld lower readings for 98 ms per
+side. Both sides qualified again in block 69. Across the four opens
+the oldest receipt at write completion was 6.38 ms. Both amplifiers
+reported idle without errors by 19.1 ms after each drop request.
+The six routes were restored and all PCMs closed after every run.
+Register observations do not measure electrical cutoff.
+
+Lua 5.4 and the stock WirePlumber file sink passed with hardware
+hidden, including a 410 ms wait after the claim, missing, late,
+withdrawn and stale claims, and the absolute deadline. One earlier
+null-output rehearsal stopped on the relay deadline waiting for
+block index 8, before any nonzero write. Its cause remains open.
+The revised null-output runs passed both opens for silence and
+music. The ARM64 paired and feedback tests and the Mac paired test
+under address and undefined behavior sanitizers passed. No installed
+audio configuration changed. The test owner and relay are private.
+
+#### Overlapping speaker startup checks
+
+**December 23, FIVE1222, charging at the greeter.** The
+[first request tests](#starting-on-the-first-player-request) reached
+the release decision with 87 or 88 voltage/current (VI) packets.
+The clock already had its full 80. Started the silent graph earlier
+to overlap meter warmup with the last part of clock measurement.
+Kept all 24 playback transitions, both meter checks, 40 ms between
+sensor launches, the 7.5 ms receipt limit and the same quiet output
+limits. Notified the owner before spawning the metadata command and
+removed a duplicate seat query. Still checked the active greeter
+and closed PCMs immediately before setup.
+
+The [observer](../userspace/pz13-feedback.c) validates the latest
+eight packets from each stream at two points. The early check
+permits silent callbacks at 55 VI and 45 supply packets. Both
+streams must advance before the second check at 58 VI and 54 supply
+packets or later. A failed check prevents publishing a clock origin.
+Check the age again after each calculation. The thresholds describe
+this VI-first setup. They have no calibration significance.
+
+In the first private prototype, two music starts took 609 and
+551 ms from the request. Replaced its threshold decisions with
+`short_prime`. On the ARM64 null output the C version passed two
+starts each with digital silence and simulated music. Duplicating
+the right-current slice at the second check on a software copy
+revoked the writer grant. Both channel energies stayed zero.
+No fault was injected on hardware.
+
+| Physical test with shared C check | ALSA Start (ms) | Early check (ms) | Ready (ms) | First nonzero write (ms) | VI / supply at ready |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silence | 139 | 435 | 566 | — | 81 / 71 |
+| Silence reopened | 88 | 383 | 509 | — | 80 / 70 |
+| Quiet music | 136 | 432 | 559 | 608 | 80 / 70 |
+| Quiet music reopened | 79 | 372 | 498 | 546 | 80 / 70 |
+
+All times start at the WirePlumber request. The second check ran
+at 63 or 64 VI packets and 54 supply packets. The first music
+writes came 472 and 468 ms after ALSA Start, about 36 ms earlier
+than the preceding pair on that clock. Setup before Start also
+varied. This does not establish an application or acoustic latency.
+
+Both music opens delivered every block (214 and 213). Both sides
+matched one sample after prediction in all three windows per open
+at 8 kHz. Correlations were 0.831–0.946. On reopen both channels
+carried their previous thermal estimates forward and qualified again
+in block 68. The oldest receipt at write completion was 6.20 ms.
+The smallest estimated lead on the playback clock was 8.787 ms.
+The reopened writer saw 481 pending frames twice during startup,
+just above the 480-frame rejection boundary. No underrun occurred.
+These short idle-system trials do not establish margin under load.
+
+Both amps reported idle without errors within 19.5 ms of the drop
+request in all four runs. Each restored all six controls and closed
+the PCMs. The standalone feedback test passed under address and
+undefined behavior sanitizers on the Mac and alongside the split
+renderer test on ARM64. There was no installation or change to the
+desktop EQ, amplifier gain or protection settings.
