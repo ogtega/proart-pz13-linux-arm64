@@ -324,12 +324,14 @@ clock enable counts each fell from three to zero. ADSP sleep advanced
 preceding 4.04 s. The desktop EQ sink stayed present and had no fallback
 output. No test sound played and no microphone was opened.
 
-| Hardware stream at lid close | Power | Time asleep | DDR D4 | Share |
+| Hardware stream at suspend | Power | Time asleep | DDR D4 | Share |
 |---|---|---:|---:|---:|
 | Open | Charger | 115.56 s | 0 s | 0% |
 | Open | Battery | 8,026.4 s | 0 s | 0% |
 | Closed | Battery | 106.735 s | 98.858 s | 92.62% |
 | Reopened | Battery | 109.489 s | 0 s | 0% |
+| Open, idle suspend | Battery | 2,336.967 s | 0 s | 0% |
+| Closed automatically | Battery | 112.369 s | 100.921 s | 89.81% |
 
 With the stream closed, the difference between the
 [Linux BOOTTIME and MONOTONIC clocks](https://docs.kernel.org/core-api/timekeeping.html)
@@ -357,8 +359,31 @@ The driver logged the old sensor release 63 ms **after** kernel suspend
 exit and checked the protected graph at 165 ms. No service restart,
 guard fault or change to the EQ or amplifier settings was observed.
 
-These same-boot results strongly implicate keeping the hardware stream
-open. Playback and both sensor paths closed together, so this comparison
-cannot identify which path blocked deep sleep. In the one closed
-trial, release preceded lid close by 137 s. Automatic release just before
-suspend, acoustic latency and battery savings remain untested.
+The next idle suspend lasted 2,336.967 s with the stream open. D4,
+AOSD and CXSD again recorded no entries. The old sensors were released
+57 ms after resume. Logging out then closed all three paths, so the
+subsequent ADSP sample includes awake time with the stream closed.
+
+The first manual release preceded lid close by 137 s. To test the
+timing needed for normal use, the existing private speaker service
+took a [logind sleep delay lock](https://systemd.io/INHIBITOR_LOCKS/).
+It closed only the internal adapter at the sleep request and kept
+the desktop EQ connected. The driver released both sensor streams
+166 ms after lid close. SoundWire and the codec reported suspended
+after a 3.91 s wait, before the desktop processes froze.
+
+During this battery lid test, D4 advanced 100.921 s in 112.369 s asleep.
+The three SoC counters agreed with D4 within 2 ms. The two samples
+bracketing suspend spanned 118.921 s, of which the ADSP slept 117.770 s.
+Even assigning all 6.552 s awake to ADSP sleep and allowing 250 ms for
+timing uncertainty, at least 110.968 s of ADSP sleep overlapped host
+sleep. APSS recorded just 21 ms. The Linux clocks and journal agreed
+on the host interval within 1 ms.
+
+The protected graph passed its checks 444 ms after kernel suspend exit.
+Playback and both sensor paths reopened, with the same supervisor,
+EQ output, volume, mute and amplifier settings. The user heard no hiss.
+No guard fault or service restart appeared through clock resynchronization.
+All three paths close together, so these tests cannot distinguish which
+one prevented deep sleep. First audible output latency and long-term
+battery savings remain unmeasured.
