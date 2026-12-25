@@ -309,3 +309,45 @@ The APSS counter recorded 8,026.4 s for the last sleep, but AOSD, CXSD
 and DDR D4 all showed zero entries on this boot. An earlier battery
 test reached 92% D4 on a
 different build. These observations do not identify the cause.
+
+### Protected speaker stream and platform sleep
+
+**December 25, 2026.** Closing the internal speaker stream restored deep
+sleep on the same private `wake1` boot. Pausing media alone left the
+hardware stream and both speaker sensor paths open. The ADSP's last
+recorded sleep exit preceded both earlier lid sleeps.
+
+With media paused on battery, closing only that adapter closed all three
+paths. SoundWire runtime-suspended and the LPASS macro and digital codec
+clock enable counts each fell from three to zero. ADSP sleep advanced
+4.73 s over 6.05 s of awake observation, compared with zero over the
+preceding 4.04 s. The desktop EQ sink stayed present and had no fallback
+output. No test sound played and no microphone was opened.
+
+| Hardware stream at lid close | Power | Time asleep | DDR D4 | Share |
+|---|---|---:|---:|---:|
+| Open | Charger | 115.56 s | 0 s | 0% |
+| Open | Battery | 8,026.4 s | 0 s | 0% |
+| Closed | Battery | 106.735 s | 98.858 s | 92.62% |
+
+The difference between the [Linux BOOTTIME and MONOTONIC clocks](https://docs.kernel.org/core-api/timekeeping.html)
+increased by 106.735 s.
+The journal's wall interval less its monotonic interval agreed within
+1 ms. APSS counted one entry but its 71.6 ms record covered only the
+transition. AOSD, CXSD and the separate DDR counter each agreed with D4
+within 2 ms. D0 plus D4 accounted for the full 234.71 s sampling window
+within 2 ms. ADSP recorded 207.93 s of sleep in that window. Even allowing
+for all the awake time and 250 ms of timing margin, at least 79.70 s
+overlapped system sleep.
+
+After reopening, the protected graph reported ready 447 ms after kernel
+suspend exit. Both clock counts returned to three. The ADSP recorded
+zero sleep over a further 633 s awake. The same EQ sink, volume, mute,
+amplifier settings and supervisor remained in place.
+
+Only one new lid cycle was recorded. The sensor paths were released
+137 s before lid close. A last-moment release still needs testing.
+The return to the open state was verified while awake. This strongly
+implicates the always-open hardware stream. It does not distinguish
+playback from either sensor path, establish acoustic latency or
+quantify battery savings.
