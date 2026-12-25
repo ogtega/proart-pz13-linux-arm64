@@ -212,6 +212,24 @@ struct pilot_scale {
 	int32_t voltage, current, min_v, min_i;
 	int32_t trace_q24, r0_q24, t0_q6, low_q24, high_q24;
 };
+
+// VI thermal record, one speaker. These qualify a measurement, not a playback level.
+static inline bool pilot_limits(struct pilot_scale *s, uint32_t tone_q18, uint32_t full_q10,
+				uint32_t fraction_q16, uint32_t nominal_q8)
+{
+	if (!s)
+		return false;
+	s->min_v = s->min_i = 0;
+	if (tone_q18 > UINT16_MAX || full_q10 > INT16_MAX || fraction_q16 > UINT16_MAX ||
+	    nominal_q8 < 512 || nominal_q8 > INT16_MAX)
+		return false;
+	// The DSP truncates to Q24 before applying the fraction.
+	uint64_t peak = (tone_q18 * full_q10) >> 4;
+	s->min_v = (peak * fraction_q16) >> 16;
+	s->min_i = ((int64_t)s->min_v << 8) / nominal_q8;
+	return s->min_i > 0;
+}
+
 struct pilot_lane {
 	float u[6], v[6], samples[50];
 	unsigned pos;

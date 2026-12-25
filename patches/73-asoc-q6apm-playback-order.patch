@@ -1,0 +1,331 @@
+Subject: [RFC PATCH] ASoC: q6apm: match PZ13 playback replies to outstanding periods
+
+After reference 72, use a fresh token for each normal graph 1 PCM
+write. Only release the oldest slot on a complete successful reply.
+Report XRUN on error and require close. Keep compressed tokens intact.
+Drain the router before freeing callback state using the same two
+router changes as reference 52. Apply them only once.
+
+For detached review. No deadline, firmware replay detection, physical
+cutoff or change to amplifier limits.
+SPDX-License-Identifier: GPL-2.0
+Original drivers Copyright (c) 2020, 2021, Linaro Limited
+Original router Copyright (c) 2011-2017, The Linux Foundation
+Copyright (c) 2018, Linaro Limited
+---
+diff --git a/include/linux/soc/qcom/apr.h b/include/linux/soc/qcom/apr.h
+--- a/include/linux/soc/qcom/apr.h
++++ b/include/linux/soc/qcom/apr.h
+@@ -191,6 +191,7 @@
+ gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
+ 				gpr_port_cb cb, void *priv);
+ void gpr_free_port(gpr_port_t *port);
++void gpr_free_port_sync(gpr_port_t *port);
+ int gpr_send_port_pkt(gpr_port_t *port, const struct gpr_pkt *pkt);
+ int gpr_send_pkt(gpr_device_t *gdev, const struct gpr_pkt *pkt);
+ 
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -74,7 +74,7 @@
+ }
+ EXPORT_SYMBOL_GPL(apr_send_pkt);
+ 
+-void gpr_free_port(gpr_port_t *port)
++static void __gpr_free_port(gpr_port_t *port, bool sync)
+ {
+ 	struct packet_router *gpr = port->pr;
+ 	unsigned long flags;
+@@ -83,9 +83,24 @@
+ 	idr_remove(&gpr->svcs_idr, port->id);
+ 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
+ 
++	/* A dispatch that found this port before removal may still be running. */
++	if (sync)
++		flush_work(&gpr->rx_work);
+ 	kfree(port);
+ }
++
++void gpr_free_port(gpr_port_t *port)
++{
++	__gpr_free_port(port, false);
++}
+ EXPORT_SYMBOL_GPL(gpr_free_port);
++
++/* Sleepable teardown only. Never call from the router worker. */
++void gpr_free_port_sync(gpr_port_t *port)
++{
++	__gpr_free_port(port, true);
++}
++EXPORT_SYMBOL_GPL(gpr_free_port_sync);
+ 
+ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
+ 				gpr_port_cb cb,	void *priv)
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -73,6 +73,7 @@
+ struct audio_buffer {
+ 	phys_addr_t phys;
+ 	uint32_t size;		/* size of buffer */
++	u32 write_token;
+ };
+ 
+ struct audioreach_graph_data {
+@@ -96,6 +97,8 @@
+ typedef void (*q6apm_cb) (uint32_t opcode, uint32_t token,
+ 			  void *payload, void *priv);
+ struct q6apm_graph {
++	bool ordered_pcm;
++	bool accepting;
+ 	void *priv;
+ 	q6apm_cb cb;
+ 	uint32_t id;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -471,11 +471,15 @@
+ }
+ EXPORT_SYMBOL_GPL(q6apm_graph_media_format_pcm);
+ 
++/* A late reply can survive a ring wrap, prepare or port reuse. */
++static atomic64_t pcm_token = ATOMIC64_INIT(0);
++
+ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
+ 		      uint32_t lsw_ts, uint32_t wflags)
+ {
+ 	struct apm_data_cmd_wr_sh_mem_ep_data_buffer_v2 *write_buffer;
+ 	struct audio_buffer *ab;
++	int ret;
+ 
+ 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_pkt(sizeof(*write_buffer),
+ 					DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
+@@ -487,7 +491,22 @@
+ 	write_buffer = (void *)pkt + GPR_HDR_SIZE;
+ 
+ 	mutex_lock(&graph->lock);
++	if (graph->ordered_pcm && !graph->accepting) {
++		mutex_unlock(&graph->lock);
++		return -EPIPE;
++	}
+ 	ab = &graph->rx_data.buf[graph->rx_data.dsp_buf];
++	if (graph->ordered_pcm) {
++		u64 token = atomic64_inc_return(&pcm_token);
++
++		if (ab->write_token || token > U32_MAX || len != ab->size) {
++			graph->accepting = false;
++			mutex_unlock(&graph->lock);
++			return -EPIPE;
++		}
++		pkt->hdr.token = token;
++		ab->write_token = token;
++	}
+ 
+ 	write_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
+ 	write_buffer->buf_addr_msw = upper_32_bits(ab->phys);
+@@ -502,9 +521,16 @@
+ 	if (graph->rx_data.dsp_buf >= graph->rx_data.num_periods)
+ 		graph->rx_data.dsp_buf = 0;
+ 
++	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
++	if (graph->ordered_pcm) {
++		/* Serialize the nonblocking send with write completion. */
++		ret = gpr_send_port_pkt(graph->port, pkt);
++		if (ret < 0)
++			graph->accepting = false;
++		mutex_unlock(&graph->lock);
++		return ret;
++	}
+ 	mutex_unlock(&graph->lock);
+-
+-	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
+ 
+ 	return gpr_send_port_pkt(graph->port, pkt);
+ }
+@@ -558,6 +584,34 @@
+ 	return (int)atomic_read(&data->hw_ptr);
+ }
+ EXPORT_SYMBOL_GPL(q6apm_get_hw_pointer);
++
++static bool pcm_write_done(struct q6apm_graph *graph, const struct gpr_resp_pkt *data)
++{
++	const struct data_cmd_rsp_wr_sh_mem_ep_data_buffer_done_v2 *done = data->payload;
++	struct audioreach_graph_data *rx = &graph->rx_data;
++	struct audio_buffer *ab;
++	unsigned int slot;
++
++	lockdep_assert_held(&graph->lock);
++	if (!graph->accepting)
++		return false;
++
++	slot = atomic_read(&rx->hw_ptr);
++	ab = &rx->buf[slot];
++	if (data->payload_size != sizeof(*done) || !done ||
++	    data->hdr.src_port != graph->shm_iid || !ab->write_token ||
++	    data->hdr.token != ab->write_token || done->status || done->md_status ||
++	    done->mem_map_handle != graph->info->mem_map_handle ||
++	    done->buf_addr_lsw != lower_32_bits(ab->phys) ||
++	    done->buf_addr_msw != upper_32_bits(ab->phys)) {
++		graph->accepting = false;
++		atomic_set(&rx->hw_ptr, -EPIPE);
++	} else {
++		ab->write_token = 0;
++		atomic_set(&rx->hw_ptr, slot + 1 == rx->num_periods ? 0 : slot + 1);
++	}
++	return true;
++}
+ 
+ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+@@ -590,6 +644,15 @@
+ 			break;
+ 		client_event = APM_CLIENT_EVENT_DATA_WRITE_DONE;
+ 		mutex_lock(&graph->lock);
++		if (graph->ordered_pcm) {
++			bool notify = pcm_write_done(graph, data);
++
++			/* ALSA nests the graph lock inside the stream lock. */
++			mutex_unlock(&graph->lock);
++			if (notify)
++				graph->cb(client_event, hdr->token, NULL, graph->priv);
++			break;
++		}
+ 		token = hdr->token & APM_WRITE_TOKEN_MASK;
+ 
+ 		done = data->payload;
+@@ -790,9 +853,12 @@
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+ 
++	if (graph->ordered_pcm)
++		gpr_free_port_sync(graph->port);
+ 	graph->ar_graph = NULL;
+ 	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
+-	gpr_free_port(graph->port);
++	if (!graph->ordered_pcm)
++		gpr_free_port(graph->port);
+ 	kfree(graph);
+ 
+ 	return 0;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -321,6 +321,21 @@
+ 	}
+ }
+ 
++static void pcm_accept_writes(struct q6apm_graph *graph, bool enable)
++{
++	if (graph->ordered_pcm) {
++		guard(mutex)(&graph->lock);
++		if (enable)
++			atomic_set(&graph->rx_data.hw_ptr, 0);
++		graph->accepting = enable;
++	}
++}
++
++static bool pcm_write_failed(struct q6apm_graph *graph)
++{
++	return graph->ordered_pcm && atomic_read(&graph->rx_data.hw_ptr) < 0;
++}
++
+ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 			     struct snd_pcm_substream *substream)
+ {
+@@ -340,7 +355,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (prtd->queue_failed)
++	pcm_accept_writes(prtd->graph, false);
++	if (prtd->queue_failed || pcm_write_failed(prtd->graph))
+ 		return -EIO;
+ 
+ 	cfg.direction = substream->stream;
+@@ -351,8 +367,12 @@
+ 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
+ 	if (prtd->state) {
+ 		/* clear the previous setup if any  */
+-		q6apm_graph_stop(prtd->graph);
++		ret = q6apm_graph_stop(prtd->graph);
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
++		if (prtd->graph->ordered_pcm && ret < 0) {
++			prtd->queue_failed = true;
++			return ret;
++		}
+ 	}
+ 
+ 	prtd->queue_ptr = 0;
+@@ -420,6 +440,7 @@
+ 	}
+ 
+ 	/* Now that graph as been prepared and started update the internal state accordingly */
++	pcm_accept_writes(prtd->graph, true);
+ 	prtd->state = Q6APM_STREAM_RUNNING;
+ 
+ 	return 0;
+@@ -436,7 +457,7 @@
+ 	    q6apm_is_graph_in_push_pull_mode(prtd->graph))
+ 		return 0;
+ 
+-	if (prtd->queue_failed)
++	if (prtd->queue_failed || pcm_write_failed(prtd->graph))
+ 		return -EIO;
+ 
+ 	frames = READ_ONCE(runtime->control->appl_ptr);
+@@ -476,10 +497,11 @@
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		if (prtd->queue_failed)
++		if (prtd->queue_failed || pcm_write_failed(prtd->graph))
+ 			return -EIO;
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
++		pcm_accept_writes(prtd->graph, false);
+ 		/* TODO support be handled via SoftPause Module */
+ 		prtd->state = Q6APM_STREAM_STOPPED;
+ 		prtd->queue_ptr = 0;
+@@ -528,6 +550,13 @@
+ 		goto err;
+ 	}
+ 
++	if (graph_id == 1 && substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
++	    substream->pcm->nonatomic && of_machine_is_compatible("asus,proart-pz13") &&
++	    !q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
++		guard(mutex)(&prtd->graph->lock);
++		prtd->graph->ordered_pcm = true;
++	}
++
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+ 		runtime->hw = q6apm_dai_hardware_playback;
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+@@ -585,6 +614,8 @@
+ 
+ 	return 0;
+ err:
++	if (!IS_ERR_OR_NULL(prtd->graph) && prtd->graph->ordered_pcm)
++		q6apm_graph_close(prtd->graph);
+ 	kfree(prtd);
+ 
+ 	return ret;
+@@ -596,6 +627,7 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 
++	pcm_accept_writes(prtd->graph, false);
+ 	if (prtd->state) {
+ 		/* only stop graph that is started */
+ 		q6apm_graph_stop(prtd->graph);
+@@ -635,6 +667,11 @@
+ 
+ 		ptr = bytes_to_frames(runtime, index);
+ 		return ptr;
++	}
++	if (prtd->graph->ordered_pcm) {
++		int slot = q6apm_get_hw_pointer(prtd->graph, substream->stream);
++
++		return slot < 0 ? SNDRV_PCM_POS_XRUN : slot * runtime->period_size;
+ 	}
+ 	ptr = q6apm_get_hw_pointer(prtd->graph, substream->stream) * runtime->period_size;
+ 	if (ptr)

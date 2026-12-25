@@ -1,0 +1,81 @@
+Subject: [RFC PATCH] ASoC: wsa884x: attempt shutdown on reported mute errors
+
+The mute callback ignores both field update results. A failed gain
+request can be followed by PA enable, and a failed PA disable can
+leave the speaker on even though the callback returned success.
+
+Keep the usual sequence and accept positive field update results.
+On a reported error force both enable bits off, PA first, and return
+the original error. An ordinary update can skip the write when the
+cache already contains the requested value.
+
+The trigger loop ignores mute return values. This local recovery
+does not stop the peer codec or confirm a bus write. Cache-only
+operation and silent write loss remain undetected.
+
+Review only. Outside the kernel series.
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -1802,30 +1802,39 @@
+ 	return 0;
+ }
+ 
+ static int wsa884x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ {
++	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
+ 	struct snd_soc_component *component = dai->component;
+-
+-	if (mute) {
+-		snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
+-					      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
+-					      0x0);
+-		snd_soc_component_write_field(component, WSA884X_PA_FSM_EN,
+-					      WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK,
+-					      0x0);
+-
+-	} else {
+-		snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
+-					      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
+-					      0x1);
+-		snd_soc_component_write_field(component, WSA884X_PA_FSM_EN,
+-					      WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK,
+-					      0x1);
++	int ret, err;
++
++	ret = snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
++					    WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK, !mute);
++	/* Always try to disable the PA, but never enable it after an error. */
++	if (mute || ret >= 0) {
++		err = snd_soc_component_write_field(component, WSA884X_PA_FSM_EN,
++						    WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK,
++						    !mute);
++		if (ret >= 0)
++			ret = err;
+ 	}
+-
+-	return 0;
++	if (ret >= 0)
++		return 0;
++
++	/* A failed write may have changed the cache or reached the device. */
++	err = regmap_write_bits(wsa884x->regmap, WSA884X_PA_FSM_EN,
++				WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK, 0);
++	if (err)
++		dev_err_ratelimited(dai->dev, "PA disable failed: %d\n", err);
++
++	err = regmap_write_bits(wsa884x->regmap, WSA884X_DRE_CTL_1,
++				WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK, 0);
++	if (err)
++		dev_err_ratelimited(dai->dev, "Gain control disable failed: %d\n", err);
++
++	return ret;
+ }
+ 
+ static int wsa884x_set_stream(struct snd_soc_dai *dai,
+ 			      void *stream, int direction)
+ {

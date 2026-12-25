@@ -1,0 +1,61 @@
+Subject: [PATCH] stream: defer async playback drain completion one notification
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: Copyright © 2018 Wim Taymans
+
+An asynchronous consumer can still need the last block when the player
+gets its drained event and disconnects. For non-driving async output,
+wait for one more drained notification before waking the client.
+
+Review only against PipeWire 1.6.2. This assumes a running graph that
+continues to issue drained notifications. It does not acknowledge
+delivery to a device. See docs/build-validation.md for the file tests.
+
+--- a/src/pipewire/stream.c
++++ b/src/pipewire/stream.c
+@@ -148,12 +148,13 @@
+ 	struct spa_callbacks rt_callbacks;
+ 
+ 	unsigned int have_peer_capability:1;
+ 	unsigned int disconnecting:1;
+ 	unsigned int disconnect_core:1;
+ 	unsigned int draining:1;
++	unsigned int drain_cycle:1;
+ 	unsigned int drained:1;
+ 	unsigned int allow_mlock:1;
+ 	unsigned int warn_mlock:1;
+ 	unsigned int using_trigger:1;
+ 	unsigned int trigger:1;
+ 	unsigned int early_process:1;
+@@ -1517,12 +1518,17 @@
+ };
+ 
+ static void node_drained(void *data)
+ {
+ 	struct stream *impl = data;
+ 	if (impl->draining && impl->drained) {
++		/* The async peer can still be consuming our previous cycle. */
++		if (impl->drain_cycle) {
++			impl->drain_cycle = false;
++			return;
++		}
+ 		impl->draining = false;
+ 		if (impl->io != NULL)
+ 			impl->io->status = SPA_STATUS_NEED_DATA;
+ 		call_drained(impl);
+ 	}
+ }
+@@ -2672,12 +2678,14 @@
+ static int
+ do_drain(struct spa_loop *loop,
+                  bool async, uint32_t seq, const void *data, size_t size, void *user_data)
+ {
+ 	struct stream *impl = user_data;
+ 	pw_log_trace_fp("%p", impl);
++	impl->drain_cycle = impl->direction == SPA_DIRECTION_OUTPUT &&
++			(impl->info.flags & SPA_NODE_FLAG_ASYNC) && !impl->this.node->driving;
+ 	impl->draining = true;
+ 	impl->drained = false;
+ 	return 0;
+ }
+ 
+ SPA_EXPORT

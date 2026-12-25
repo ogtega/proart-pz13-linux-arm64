@@ -347,6 +347,35 @@ def gain_interval(left, right):
     return (lo, hi) if lo <= hi else None
 
 
+def motion_coefficients(feedback, *, series_q24, mass_q24, scale_q27, rate=24000):
+    """Build one channel's motion filter for this millisecond of replay.
+
+    Use all four Q24 words (r, g, b, k) from the same excursion update.
+    The three fixed words are profile entries 97, 101 and 98 plus 78 per
+    channel. The DSP models its low band at 24 kHz. Use 48 kHz only for
+    a separate comparison against the complete waveform.
+    """
+    if type(rate) is not int or rate not in (24000, 48000):
+        raise ValueError("expected 24 or 48 kHz")
+    if not isinstance(feedback, (list, tuple)) or len(feedback) != 4:
+        raise ValueError("expected four motion parameters")
+    if (type(series_q24) is not int or not 0 <= series_q24 < 1 << 31 or
+            any(type(v) is not int or not 0 < v < 1 << 31
+                for v in (*feedback, mass_q24, scale_q27))):
+        raise ValueError("invalid motion parameters")
+    r, g, b, k = (v / 2**24 for v in feedback)
+    r += series_q24 / 2**24
+    # The profile uses milliseconds as the unit of time.
+    w = 2 * rate // 1000
+    inertia = w * w * (mass_q24 / 2**24)
+    drag = w * (r * b + g * g)
+    d = r * (inertia + k) + drag
+    x = (scale_q27 / 2**27) * g / d
+    coefficients = x, 2*x, x, 2*r*(k - inertia)/d, (r*(inertia + k) - drag)/d
+    _section(coefficients)
+    return coefficients
+
+
 def motion_peaks(blocks):
     """Yield one channel's post-gain model peak per ms, before scale and margins.
 

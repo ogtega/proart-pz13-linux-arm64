@@ -1,0 +1,614 @@
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -27,6 +27,7 @@
+ 	~CameraLens();
+ 
+ 	int init();
++	int focusPosition() const;
+ 	int setFocusPosition(int32_t position);
+ 
+ 	const std::string &model() const { return model_; }
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -12,6 +12,7 @@
+ #include <initializer_list>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <stdint.h>
+ #include <string>
+ #include <tuple>
+@@ -48,7 +49,7 @@
+ class SoftwareIsp : public Object
+ {
+ public:
+-	SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++	SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 		    ControlInfoMap *ipaControls);
+ 	~SoftwareIsp();
+ 
+@@ -89,6 +90,17 @@
+ 	Signal<const ControlList &> setSensorControls;
+ 
+ private:
++	void updateFocus(double score);
++	CameraLens *lens_ = nullptr;
++	std::vector<int32_t> positions_;
++	std::optional<int32_t> savedFocus_;
++	size_t step_ = 0;
++	size_t best_ = 0;
++	double bestScore_ = 0;
++	unsigned int stableFrames_ = 0;
++	int32_t lastExposure_ = 0;
++	int32_t lastGain_ = 0;
++
+ 	void saveIspParams();
+ 	void setSensorCtrls(const ControlList &sensorControls);
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -82,6 +82,8 @@
+ 	}
+ 
+ 	Signal<uint32_t, uint32_t> statsReady;
++	Signal<double> focusScore;
++	bool measureFocus = false;
+ 
+ private:
+ 	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[]);
+@@ -118,6 +120,8 @@
+ 
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	SwIspStats stats_;
++	uint64_t edges_ = 0;
++	uint64_t energy_ = 0;
+ 	Benchmark bench_;
+ };
+ 
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -24,8 +24,15 @@
+ 
+ LOG_DEFINE_CATEGORY(IPASoftAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const YamlObject &tuningData)
++int Adjust::init(IPAContext &context, const YamlObject &tuningData)
+ {
++	lowLightGamma_ = tuningData["lowLightGamma"].get<float>(kDefaultGamma);
++	lowLightContrast_ = tuningData["lowLightContrast"].get<float>(kDefaultContrast);
++	if (!(lowLightGamma_ >= 0.1f && lowLightGamma_ <= 10.0f &&
++	      lowLightContrast_ >= 0.0f && lowLightContrast_ <= 2.0f))
++		return -EINVAL;
++
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+ 	context.ctrlMap[&controls::Contrast] =
+@@ -39,6 +46,7 @@
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
++	manualGamma_ = false;
+ 	context.activeState.knobs.gamma = kDefaultGamma;
+ 	context.activeState.knobs.contrast = std::optional<float>();
+ 	context.activeState.knobs.saturation = std::optional<float>();
+@@ -53,6 +61,7 @@
+ {
+ 	const auto &gamma = controls.get(controls::Gamma);
+ 	if (gamma.has_value()) {
++		manualGamma_ = true;
+ 		context.activeState.knobs.gamma = gamma.value();
+ 		LOG(IPASoftAdjust, Debug) << "Setting gamma to " << gamma.value();
+ 	}
+@@ -97,8 +106,17 @@
+ 		     IPAFrameContext &frameContext,
+ 		     DebayerParams *params)
+ {
+-	frameContext.gamma = context.activeState.knobs.gamma;
+-	frameContext.contrast = context.activeState.knobs.contrast;
++	/* Ease in only over the last stop of the available exposure budget. */
++	const auto &agc = context.activeState.agc;
++	const auto &limits = context.configuration.agc;
++	const double ceiling = limits.againMax * limits.exposureMax;
++	float weight = agc.valid && ceiling > 0
++		? std::clamp(2 * agc.again * agc.exposure / ceiling - 1, 0.0, 1.0)
++		: 0.0f;
++	frameContext.gamma = manualGamma_ ? context.activeState.knobs.gamma
++		: kDefaultGamma + weight * (lowLightGamma_ - kDefaultGamma);
++	frameContext.contrast = context.activeState.knobs.contrast.value_or(
++		kDefaultContrast + weight * (lowLightContrast_ - kDefaultContrast));
+ 
+ 	auto &saturation = context.activeState.knobs.saturation;
+ 	if (context.ccmEnabled && saturation) {
+@@ -106,8 +124,8 @@
+ 		frameContext.saturation = saturation;
+ 	}
+ 
+-	params->gamma = 1.0 / context.activeState.knobs.gamma;
+-	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
++	params->gamma = 1.0 / frameContext.gamma;
++	const float contrast = frameContext.contrast.value();
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ }
+ 
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -42,6 +42,9 @@
+ 		     ControlList &metadata) override;
+ 
+ private:
++	float lowLightGamma_ = kDefaultGamma;
++	float lowLightContrast_ = 1.0f;
++	bool manualGamma_ = false;
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
+ };
+ 
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <chrono>
++#include <cmath>
+ #include <stdint.h>
+ #include <sys/mman.h>
+ 
+@@ -78,6 +79,7 @@
+ 	SwIspStats *stats_;
+ 	std::unique_ptr<CameraSensorHelper> camHelper_;
+ 	ControlInfoMap sensorInfoMap_;
++	std::optional<double> gainCeiling_;
+ 
+ 	/* Local parameter storage */
+ 	struct IPAContext context_;
+@@ -131,6 +133,10 @@
+ 		return -EINVAL;
+ 	}
+ 
++	gainCeiling_ = (*data)["analogueGainCeiling"].get<double>();
++	if (gainCeiling_ && (!camHelper_ || !std::isfinite(*gainCeiling_) || *gainCeiling_ < 1))
++		return -EINVAL;
++
+ 	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+ 	if (ret)
+ 		return ret;
+@@ -159,11 +165,6 @@
+ 		}
+ 
+ 		params_ = static_cast<DebayerParams *>(mem);
+-		params_->blackLevel = { { 0.0, 0.0, 0.0 } };
+-		params_->gamma = 1.0 / algorithms::kDefaultGamma;
+-		params_->contrastExp = 1.0;
+-		params_->gains = { { 1.0, 1.0, 1.0 } };
+-		/* combinedMatrix is reset for each frame. */
+ 	}
+ 
+ 	{
+@@ -228,6 +229,15 @@
+ 		context_.configuration.agc.againMin = camHelper_->gain(againMin);
+ 		context_.configuration.agc.againMax = camHelper_->gain(againMax);
+ 		context_.configuration.agc.again10 = camHelper_->gain(1.0);
++		if (gainCeiling_) {
++			/* gain(1) decodes register code 1, not unity gain. */
++			auto &agc = context_.configuration.agc;
++			agc.againMin = std::max(1.0, agc.againMin);
++			agc.againMax = std::min(*gainCeiling_, agc.againMax);
++			if (agc.againMin > agc.againMax)
++				return -EINVAL;
++			agc.again10 = agc.againMin;
++		}
+ 		context_.configuration.agc.againMinStep =
+ 			(context_.configuration.agc.againMax -
+ 			 context_.configuration.agc.againMin) /
+@@ -267,6 +277,12 @@
+ 
+ int IPASoftSimple::start()
+ {
++	/* Seed the first frame before the asynchronous parameter updates. */
++	params_->combinedMatrix = Matrix<float, 3, 3>::identity();
++	params_->blackLevel = RGB<float>(context_.activeState.blc.level / 255.0f);
++	params_->gamma = 1.0 / algorithms::kDefaultGamma;
++	params_->contrastExp = 1.0;
++	params_->gains = { { 1.0, 1.0, 1.0 } };
+ 	return 0;
+ }
+ 
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -77,6 +77,19 @@
+ }
+ 
+ /**
++ * \brief Read the current actuator position
++ * \return The current position, or a negative error code on failure
++ */
++int CameraLens::focusPosition() const
++{
++	auto values = subdev_->getControls({ { V4L2_CID_FOCUS_ABSOLUTE } });
++	if (!values.contains(V4L2_CID_FOCUS_ABSOLUTE))
++		return -EINVAL;
++
++	return values.get(V4L2_CID_FOCUS_ABSOLUTE).get<int32_t>();
++}
++
++/**
+  * \brief This function sets the focal point of the lens to a specific position.
+  * \param[in] position The focal point of the lens
+  *
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -68,6 +68,7 @@
+ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
++uniform float shadowThreshold;
+ uniform float contrastExp;
+ 
+ float apply_contrast(float value)
+@@ -78,6 +79,34 @@
+ 	else
+ 		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+ }
++
++#if defined(RAW10P)
++/* Each group ends in one byte with four pairs of least significant bits. */
++float sample10(vec2 pixel)
++{
++	pixel = clamp(pixel, vec2(0.0), tex_size - 1.0);
++	float lane = mod(pixel.x, 4.0);
++	float base = (pixel.x - lane) * 1.25;
++	float hi = texture2D(tex_y, vec2(base + lane, pixel.y) * tex_step).r;
++	float lo = texture2D(tex_y, vec2(base + 4.0, pixel.y) * tex_step).r;
++	float bits = mod(floor(floor(lo * 255.0 + 0.5) / exp2(2.0 * lane)), 4.0);
++	return (hi * 1020.0 + bits) / 1023.0;
++}
++#endif
++
++#ifdef SMOOTH_CHROMA
++/* A complete Bayer cell, in the same phase as the centre pixel. */
++vec3 cell(vec2 p, vec2 d, bool col, bool row)
++{
++	float a = sample10(p + 2.0 * d);
++	float b = sample10(p + vec2(2.0, 3.0) * d);
++	float c = sample10(p + vec2(3.0, 2.0) * d);
++	float e = sample10(p + 3.0 * d);
++	float g = (col == row) ? (b + c) * 0.5 : (a + e) * 0.5;
++	return col ? (row ? vec3(a, g, e) : vec3(b, g, c))
++		   : (row ? vec3(c, g, b) : vec3(e, g, a));
++}
++#endif
+ 
+ void main(void)
+ {
+@@ -211,11 +240,30 @@
+ 		fetch(xcoords[1], center_bytes.y),	/* B1: (1,0) */
+ 		fetch(xcoords[1], ycoords[1]),		/* D3: (1,1) */
+ 		fetch(xcoords[0], ycoords[1]));		/* D2: (-1,1) */
++#if defined(RAW10P)
++	if (shadowThreshold > 0.0) {
++		C = sample10(center_pixel);
++		patterns = vec4(sample10(center_pixel + vec2(0, -1)),
++				sample10(center_pixel + vec2(-1, 0)),
++				sample10(center_pixel + vec2(-1, -1)),
++				sample10(center_pixel + vec2(1, -1)));
++		temp = vec4(sample10(center_pixel + vec2(0, 1)),
++			    sample10(center_pixel + vec2(1, 0)),
++			    sample10(center_pixel + vec2(1, 1)),
++			    sample10(center_pixel + vec2(-1, 1)));
++	}
++#endif
+ 	patterns = (patterns + temp) * 0.5;
+ 		/* .x = (A0 + A1) / 2.0, .y = (B0 + B1) / 2.0 */
+ 		/* .z = (D0 + D3) / 2.0, .w = (D1 + D2) / 2.0 */
+ 	patterns.w = (patterns.z + patterns.w) * 0.5;
+ 	patterns.z = (patterns.x + patterns.y) * 0.5;
++
++	/* The diagonals of green sites are also green. Keep high-contrast edges. */
++	if (shadowThreshold > 0.0 && even_col != even_row) {
++		float diff = abs(C - patterns.w);
++		C = mix(C, patterns.w, 0.7 * (1.0 - smoothstep(0.0, shadowThreshold, diff)));
++	}
+ 
+ 	rgb = even_col ?
+ 		(even_row ?
+@@ -225,6 +273,17 @@
+ 			vec3(patterns.y, C, patterns.x) :
+ 			vec3(patterns.wz, C));
+ 
++#ifdef SMOOTH_CHROMA
++	/* Average chroma in flat areas while retaining local luminance detail. */
++	vec3 around = 0.25 * (cell(center_pixel, vec2(-1, -1), even_col, even_row) +
++			      cell(center_pixel, vec2(1, -1), even_col, even_row) +
++			      cell(center_pixel, vec2(-1, 1), even_col, even_row) +
++			      cell(center_pixel, vec2(1, 1), even_col, even_row));
++	vec3 delta = around - rgb;
++	float dy = dot(delta, vec3(0.25, 0.5, 0.25));
++	float blend = 1.0 - smoothstep(0.008, 0.036, abs(dy));
++	rgb += blend * (0.72 * delta - 0.45 * dy);
++#endif
+ 	rgb = rgb - blacklevel;
+ 
+ 	/*
+@@ -276,6 +335,11 @@
+ 	 * contrastExp 0..2 contrast to 0..infinity; avoid actual infinity at tan(pi/2)
+ 	 */
+ 	rgb = clamp(rgb, 0.0, 1.0);
++	/* Suppress false colour near the noise floor before lifting shadows. */
++	if (shadowThreshold > 0.0) {
++		float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++		rgb = mix(vec3(y), rgb, smoothstep(0.0, shadowThreshold, y));
++	}
+ 	rgb.r = apply_contrast(rgb.r);
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -29,14 +29,20 @@
+  */
+ 
+ /**
+- * \fn DebayerEGL::DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration)
++ * \fn DebayerEGL::DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration, float shadowChromaThreshold, bool smoothChroma)
+  * \brief Construct a DebayerEGL object
+  * \param[in] stats Statistics processing object
+  * \param[in] configuration Global configuration reference
++ * \param[in] shadowChromaThreshold Linear light cutoff for shadow desaturation
++ * \param[in] smoothChroma Filter colour over adjacent Bayer blocks
+  */
+-DebayerEGL::DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration)
++DebayerEGL::DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration,
++		       float shadowChromaThreshold, bool smoothChroma)
+ 	: Debayer(configuration), stats_(std::move(stats))
+ {
++	smoothChroma_ = smoothChroma;
++	shadowChromaThreshold_ = shadowChromaThreshold > 0 && shadowChromaThreshold <= 1
++				   ? shadowChromaThreshold : 0;
+ }
+ 
+ DebayerEGL::~DebayerEGL()
+@@ -102,6 +108,7 @@
+ 	textureUniformBayerDataIn_ = glGetUniformLocation(programId_, "tex_y");
+ 	ccmUniformDataIn_ = glGetUniformLocation(programId_, "ccm");
+ 	blackLevelUniformDataIn_ = glGetUniformLocation(programId_, "blacklevel");
++	shadowThresholdUniform_ = glGetUniformLocation(programId_, "shadowThreshold");
+ 	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
+ 
+@@ -208,6 +215,8 @@
+ 	case libcamera::formats::SGRBG10_CSI2P:
+ 	case libcamera::formats::SRGGB10_CSI2P:
+ 		egl_.pushEnv(shaderEnv, "#define RAW10P");
++		if (smoothChroma_)
++			egl_.pushEnv(shaderEnv, "#define SMOOTH_CHROMA");
+ 		if (BayerFormat::fromPixelFormat(inputFormat).packing == BayerFormat::Packing::None) {
+ 			fragmentShaderData = bayer_unpacked_frag;
+ 			fragmentShaderDataLen = bayer_unpacked_frag_len;
+@@ -494,6 +503,7 @@
+ 	/*
+ 	 * Gamma
+ 	 */
++	glUniform1f(shadowThresholdUniform_, shadowChromaThreshold_);
+ 	glUniform1f(gammaUniformDataIn_, params.gamma);
+ 	LOG(Debayer, Debug) << " gammaUniformDataIn_ " << gammaUniformDataIn_ << " data " << params.gamma;
+ 
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -38,7 +38,8 @@
+ class DebayerEGL : public Debayer
+ {
+ public:
+-	DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration);
++	DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration,
++		   float shadowChromaThreshold, bool smoothChroma);
+ 	~DebayerEGL();
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+@@ -105,6 +106,9 @@
+ 	GLint blackLevelUniformDataIn_;
+ 
+ 	/* Gamma */
++	float shadowChromaThreshold_;
++	bool smoothChroma_;
++	GLint shadowThresholdUniform_;
+ 	GLint gammaUniformDataIn_;
+ 
+ 	/* Contrast */
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -7,7 +7,9 @@
+ 
+ #include "libcamera/internal/software_isp/software_isp.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <linux/v4l2-controls.h>
+ #include <stdint.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
+@@ -21,6 +23,7 @@
+ #include <libcamera/formats.h>
+ #include <libcamera/stream.h>
+ 
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/ipa_manager.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
+@@ -77,7 +80,7 @@
+  * \param[out] ipaControls The IPA controls to update
+  * handler
+  */
+-SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls)
+ 	: ispWorkerThread_("SWIspWorker"),
+ 	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+@@ -103,6 +106,25 @@
+ 		return;
+ 	}
+ 	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
++
++	const auto &profile = configuration.configuration()["software_isp"]["cameras"][sensor->id()];
++	bool match = profile["sensor"].get<std::string>() == sensor->model();
++	CameraLens *lens = sensor->focusLens();
++	match = match && profile["lens"].get<std::string>() == (lens ? lens->model() : "none");
++	if (match && lens) {
++		auto positions = profile["focusPositions"].getList<int32_t>();
++		const auto &range = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++		if (positions && positions->size() >= 2 && positions->size() <= 16 &&
++		    std::is_sorted(positions->begin(), positions->end()) &&
++		    std::all_of(positions->begin(), positions->end(), [&](int32_t pos) {
++			    return pos >= range.min().get<int32_t>() && pos <= range.max().get<int32_t>();
++		    })) {
++			lens_ = lens;
++			positions_ = *positions;
++			stats->measureFocus = true;
++			stats->focusScore.connect(this, &SoftwareIsp::updateFocus);
++		}
++	}
+ 
+ #if HAVE_DEBAYER_EGL
+ 	std::optional<std::string> softISPMode = configuration.envOption("LIBCAMERA_SOFTISP_MODE", { "software_isp", "mode" });
+@@ -115,7 +137,9 @@
+ 	}
+ 
+ 	if (!softISPMode || softISPMode == "gpu")
+-		debayer_ = std::make_unique<DebayerEGL>(std::move(stats), configuration);
++		debayer_ = std::make_unique<DebayerEGL>(std::move(stats), configuration,
++			match ? profile["shadowChromaThreshold"].get<float>(0.0f) : 0.0f,
++			match && profile["smoothChroma"].get<bool>(false));
+ 
+ #endif
+ 	if (!debayer_)
+@@ -136,8 +160,14 @@
+ 	 * The API tuning file is made from the sensor name. If the tuning file
+ 	 * isn't found, fall back to the 'uncalibrated' file.
+ 	 */
+-	std::string ipaTuningFile =
+-		ipa_->configurationFile(sensor->model() + ".yaml", "uncalibrated.yaml");
++	std::string file = sensor->model() + ".yaml";
++	if (match) {
++		auto tuning = profile["tuningFile"].get<std::string>();
++		if (tuning && tuning->find('/') == std::string::npos && tuning->size() > 5 &&
++		    tuning->compare(tuning->size() - 5, 5, ".yaml") == 0)
++			file = *tuning;
++	}
++	std::string ipaTuningFile = ipa_->configurationFile(file, "uncalibrated.yaml");
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+ 	int ret = sensor->sensorInfo(&sensorInfo);
+@@ -349,6 +379,16 @@
+ 	if (ret)
+ 		return ret;
+ 
++	saveIspParams();
++	if (lens_) {
++		int32_t pos = lens_->focusPosition();
++		if (pos >= 0 && !lens_->setFocusPosition(positions_[0])) {
++			savedFocus_ = pos;
++			best_ = step_ = stableFrames_ = 0;
++			bestScore_ = 0;
++		}
++	}
++
+ 	ispWorkerThread_.start();
+ 
+ 	return debayer_->invokeMethod(&Debayer::start,
+@@ -371,6 +411,11 @@
+ 
+ 	Thread::current()->dispatchMessages(Message::Type::InvokeMessage, this);
+ 
++	if (savedFocus_) {
++		if (lens_->setFocusPosition(*savedFocus_))
++			LOG(SoftwareIsp, Warning) << "Could not restore focus";
++		savedFocus_.reset();
++	}
+ 	ipa_->stop();
+ 
+ 	for (auto buffer : queuedOutputBuffers_) {
+@@ -408,7 +453,50 @@
+ 
+ void SoftwareIsp::setSensorCtrls(const ControlList &sensorControls)
+ {
++	if (savedFocus_ && step_ < positions_.size()) {
++		int32_t exposure = sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
++		int32_t gain = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
++		if (lastExposure_ != exposure || lastGain_ != gain) {
++			stableFrames_ = 0;
++			/* Don't compare scores from different exposures. */
++			if (step_) {
++				lens_->setFocusPosition(positions_[best_]);
++				step_ = positions_.size();
++			}
++		} else {
++			stableFrames_++;
++		}
++		lastExposure_ = exposure;
++		lastGain_ = gain;
++	}
+ 	setSensorControls.emit(sensorControls);
++}
++
++/* One scan per stream, after two stable statistics intervals. */
++void SoftwareIsp::updateFocus(double score)
++{
++	if (!savedFocus_ || step_ >= positions_.size() || stableFrames_ < 8)
++		return;
++
++	LOG(SoftwareIsp, Debug) << "Focus " << positions_[step_] << " score " << score;
++	if (score > bestScore_ * 1.05) {
++		bestScore_ = score;
++		best_ = step_;
++	}
++
++	/* Positions run from far to near. Stop once past a clear peak. */
++	++step_;
++	if (score < 0.90 * bestScore_)
++		step_ = positions_.size();
++	if (step_ == positions_.size()) {
++		LOG(SoftwareIsp, Debug) << "Focus lock " << positions_[best_];
++		if (lens_->setFocusPosition(positions_[best_]))
++			LOG(SoftwareIsp, Warning) << "Could not lock focus";
++	} else if (lens_->setFocusPosition(positions_[step_])) {
++		LOG(SoftwareIsp, Warning) << "Stopping focus scan";
++		lens_->setFocusPosition(positions_[best_]);
++		step_ = positions_.size();
++	}
+ }
+ 
+ void SoftwareIsp::statsReady(uint32_t frame, uint32_t bufferId)
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -276,6 +276,16 @@
+ 		std::swap(src0, src1);
+ 
+ 	SWSTATS_START_LINE_STATS(uint8_t)
++
++	/* Compare neighbouring green samples in the middle half of the row. */
++	if (measureFocus) {
++		for (unsigned int x = 5 * (widthInBytes / 20 + 1);
++		     x < 3 * widthInBytes / 4; x += 5) {
++			int diff = src1[x] - src1[x - 5];
++			edges_ += diff * diff;
++			energy_ += src1[x] * src1[x];
++		}
++	}
+ 
+ 	/* x += 5 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < widthInBytes; x += 5) {
+@@ -334,6 +344,7 @@
+ 
+ 	stats_.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 	stats_.yHistogram.fill(0);
++	edges_ = energy_ = 0;
+ }
+ 
+ /**
+@@ -346,6 +357,8 @@
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
+ 	stats_.valid = frame % kStatPerNumFrames == 0;
++	if (stats_.valid && energy_)
++		focusScore.emit(static_cast<double>(edges_) / energy_);
+ 	*sharedStats_ = stats_;
+ 	statsReady.emit(frame, bufferId);
+ }

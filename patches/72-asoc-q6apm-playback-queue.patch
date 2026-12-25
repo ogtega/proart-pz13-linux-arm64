@@ -1,0 +1,107 @@
+Subject: [RFC PATCH] ASoC: q6apm: reject playback retries after failed submission
+
+ALSA can roll back an entire application write after a partial send.
+The graph has already selected its next fragment. Require reopening
+the PCM on a submission error, including errors before START. Reset
+the queue when preparing new fragments and bound the pending frames
+across the ALSA pointer boundary.
+
+For review only. This does not retract in-flight data, confirm a DSP
+stop or validate hardware protection.
+Source SPDX-License-Identifier: GPL-2.0
+---
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -91,6 +91,7 @@
+ 	uint64_t copied_total;
+ 	uint16_t bits_per_sample;
+ 	snd_pcm_uframes_t queue_ptr;
++	bool queue_failed;
+ 	bool next_track;
+ 	enum stream_state state;
+ 	struct q6apm_graph *graph;
+@@ -339,6 +340,9 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (prtd->queue_failed)
++		return -EIO;
++
+ 	cfg.direction = substream->stream;
+ 	cfg.sample_rate = runtime->rate;
+ 	cfg.num_channels = runtime->channels;
+@@ -351,6 +355,7 @@
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 	}
+ 
++	prtd->queue_ptr = 0;
+ 	prtd->last_pos_index = 0;
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+ 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+@@ -424,24 +429,40 @@
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+-	int i, ret = 0, avail_periods;
+-
+-	if (q6apm_is_graph_in_push_pull_mode(prtd->graph))
++	snd_pcm_uframes_t frames;
++	int ret;
++
++	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
++	    q6apm_is_graph_in_push_pull_mode(prtd->graph))
+ 		return 0;
+ 
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
+-		for (i = 0; i < avail_periods; i++) {
+-			ret = q6apm_write_async(prtd->graph, prtd->pcm_count, 0, 0, NO_TIMESTAMP);
+-			if (ret < 0) {
+-				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
+-				return ret;
+-			}
+-			prtd->queue_ptr += runtime->period_size;
+-		}
+-	}
+-
+-	return ret;
++	if (prtd->queue_failed)
++		return -EIO;
++
++	frames = READ_ONCE(runtime->control->appl_ptr);
++	if (frames >= runtime->boundary)
++		return -EINVAL;
++	if (frames < prtd->queue_ptr)
++		frames += runtime->boundary;
++	frames -= prtd->queue_ptr;
++	if (frames > runtime->buffer_size)
++		return -EINVAL;
++
++	while (frames >= runtime->period_size) {
++		ret = q6apm_write_async(prtd->graph, prtd->pcm_count, 0, 0, NO_TIMESTAMP);
++		if (ret < 0) {
++			/* ALSA rolls back appl_ptr but cannot retract earlier sends. */
++			prtd->queue_failed = true;
++			dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
++			return -EPIPE;
++		}
++		prtd->queue_ptr += runtime->period_size;
++		if (prtd->queue_ptr >= runtime->boundary)
++			prtd->queue_ptr -= runtime->boundary;
++		frames -= runtime->period_size;
++	}
++
++	return 0;
+ }
+ 
+ static int q6apm_dai_trigger(struct snd_soc_component *component,
+@@ -455,6 +476,8 @@
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (prtd->queue_failed)
++			return -EIO;
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		/* TODO support be handled via SoftPause Module */

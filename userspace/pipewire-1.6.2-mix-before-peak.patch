@@ -1,0 +1,102 @@
+Subject: [PATCH] audioconvert: allow the last playback filter to follow channelmix
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: Copyright © 2021–2022 Wim Taymans
+
+Review only against PipeWire 1.6.2. An opt-in linked peak limiter can
+act on the actual software volume without taking over volume controls.
+Set channelmix.before = true on that filter graph only. Keep the filter
+bit set until the mixer has picked its scratch buffer. The mixer clears
+its own bit, so it runs once.
+
+Use only on a sink with matching layouts and a final filter that emits
+silence for silent input. A filter with a tail could make mute leak.
+Resampling and format conversion may still follow this stage.
+
+--- a/spa/plugins/audioconvert/audioconvert.c
++++ b/spa/plugins/audioconvert/audioconvert.c
+@@ -250,6 +250,7 @@
+ 	uint32_t latency;
+ 	bool removing;
+ 	bool setup;
++	bool mix_before;
+ };
+ 
+ struct impl {
+@@ -1126,6 +1127,7 @@
+ 	if (g->removing)
+ 		return;
+ 
++	g->mix_before = false;
+ 	g->n_inputs = info->n_inputs;
+ 	g->n_outputs = info->n_outputs;
+ 	for (i = 0; props && i < props->n_items; i++) {
+@@ -1135,6 +1137,8 @@
+ 			spa_atou32(s, &g->n_inputs, 0);
+ 		else if (spa_streq(k, "n_outputs"))
+ 			spa_atou32(s, &g->n_outputs, 0);
++		else if (spa_streq(k, "channelmix.before"))
++			g->mix_before = spa_atob(s);
+ 		else if (spa_streq(k, "inputs.audio.position"))
+ 			spa_audio_parse_position_n(s, strlen(s), g->inputs_position,
+ 					SPA_N_ELEMENTS(g->inputs_position), &g->n_inputs);
+@@ -3778,8 +3782,20 @@
+ 		for (i = 0; i < this->n_graph; i++) {
+ 			struct filter_graph *fg = this->filter_graph[i];
+ 
+-			if (i + 1 == this->n_graph)
++			if (i + 1 == this->n_graph) {
++				/* A sink limiter may need the post-volume mix. Keep
++				 * the normal order for channel conversions. */
++				if (fg->mix_before && SPA_FLAG_IS_SET(ctx->bits, MIX_BIT) &&
++				    this->direction == SPA_DIRECTION_OUTPUT &&
++				    fg->n_inputs == fg->n_outputs && fg->n_inputs <= MAX_CHANNELS &&
++				    fg->n_inputs == this->mix.src_chan && fg->n_outputs == this->mix.dst_chan &&
++				    memcmp(fg->inputs_position, fg->outputs_position,
++					   fg->n_inputs * sizeof(uint32_t)) == 0 &&
++				    memcmp(fg->outputs_position, this->dir[SPA_DIRECTION_OUTPUT].format.info.raw.position,
++					   fg->n_outputs * sizeof(uint32_t)) == 0)
++					add_channelmix_stage(this, ctx);
+ 				SPA_FLAG_CLEAR(ctx->bits, FILTER_BIT);
++			}
+ 
+ 			add_filter_stage(this, i, fg, ctx);
+ 		}
+--- a/spa/plugins/filter-graph/filter-graph.c
++++ b/spa/plugins/filter-graph/filter-graph.c
+@@ -170,6 +170,7 @@
+ 
+ struct graph {
+ 	struct impl *impl;
++	bool mix_before;
+ 
+ 	uint32_t n_nodes;
+ 	struct spa_list node_list;
+@@ -263,7 +264,7 @@
+ 	if (impl->info.change_mask || full) {
+ 		char n_inputs[64], n_outputs[64], latency[64];
+ 		char n_default_inputs[64], n_default_outputs[64];
+-		struct spa_dict_item items[6];
++		struct spa_dict_item items[8];
+ 		struct spa_dict dict = SPA_DICT(items, 0);
+ 		char in_pos[MAX_CHANNELS * 8];
+ 		char out_pos[MAX_CHANNELS * 8];
+@@ -289,6 +290,8 @@
+ 					graph->n_outputs_position, graph->outputs_position);
+ 			items[dict.n_items++] = SPA_DICT_ITEM("outputs.audio.position", out_pos);
+ 		}
++		if (graph->mix_before)
++			items[dict.n_items++] = SPA_DICT_ITEM("channelmix.before", "true");
+ 		items[dict.n_items++] = SPA_DICT_ITEM("latency",
+ 				spa_dtoa(latency, sizeof(latency),
+ 					(graph->min_latency + graph->max_latency) / 2.0f));
+@@ -2115,6 +2118,10 @@
+ 			}
+ 			impl->info.n_outputs = res;
+ 		}
++		else if (spa_streq("channelmix.before", key)) {
++			if (spa_json_parse_bool(val, len, &graph->mix_before) <= 0)
++				return -EINVAL;
++		}
+ 		else if (spa_streq("inputs.audio.position", key)) {
+ 			if (!spa_json_is_array(val, len) ||
+ 			    (len = spa_json_container_len(&it[0], val, len)) < 0) {

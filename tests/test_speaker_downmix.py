@@ -54,42 +54,126 @@ def tone_peak(window, hz):
                             for fn in (math.sin, math.cos))) / len(window)
 
 
-def steady_window(data, slot, stage, skip, length):
-    values = data[slot::4]
+def steady_window(data, slot, stage, skip, length, channels=4):
+    values = data[slot::channels]
     onset = next((i for i, v in enumerate(values) if abs(v) > 100), None)
     if onset is None or onset + skip + length > len(values):
         raise AssertionError((stage, slot, 'missing or short capture'))
     start = onset + skip
     window = values[start:start + length]
-    # A missing audio block can look like a small gain error.
-    for i in range(0, length, 48):
-        if max(map(abs, window[i:i + 48])) < 10:
-            raise AssertionError((stage, slot, 'quiet millisecond at frame', start + i))
+    # A missing block need not start on a 1 ms boundary. Report its full
+    # length within the window so a lost graph cycle is recognizable.
+    quiet = 0
+    for i, sample in enumerate(window):
+        quiet = quiet + 1 if abs(sample) < 10 else 0
+        if quiet == 48:
+            first = i + 1 - quiet
+            end = next((j for j in range(i + 1, length) if abs(window[j]) >= 10), length)
+            raise AssertionError((stage, slot, 'quiet frames', end - first, 'at frame', start + first))
     return window
 
 
-def check_output(launch, *, peak_test=False, prime=False, volume_test=False, split=False):
+def check_music_volume(sink, render_samples, launch, read_output):
+    target = str(sink['id'])
+    key = 'music:Endpoint attenuation (dB)'
+
+    def processor():
+        return next((n for n in nodes(dump(), 'Audio/Sink')
+                     if n['info']['props'].get('filter.smart.name') == 'pz13.music'), None)
+
+    wait_for(processor)
+
+    def attenuation():
+        node = processor()
+        for p in node['info']['params']['Props']:
+            params = p.get('params', [])
+            if key in params:
+                return params[params.index(key) + 1]
+
+    # No padding after the last impulse. The delayed peak must survive player exit.
+    impulses = array.array('h', [0]) * (4097 * 2)
+    impulses[0] = impulses[-2] = 80
+    data = render_samples(('FL', 'FR'), impulses, 48000, pad_end=False)
+    left = data[::2]
+    first = next((i for i, x in enumerate(left) if abs(x) > 30), None)
+    if first is None or first < 100 or len(left) < first + 4352 or any(data[1::2]) or any(
+            abs(left[i] - left[i + 4096]) > 1 for i in range(first - 100, first + 256)):
+        raise AssertionError('missing or shortened Music response after player exit')
+
+    # Check the loaded two-stage profile before touching any filter controls.
+    tone = array.array('h', (round(512 * math.sin(math.tau * i * 3000 / 48000))
+                             if c == 0 else 0 for i in range(32768) for c in range(2)))
+    for enabled, gain in ((None, 3.9), (0, 6.22), (1, 3.9), (0, 6.22)):
+        if enabled is not None:
+            sp.run(['pw-cli', 'set-param', str(processor()['id']), 'Props',
+                    '{ params = [ "music:Adaptive tone" %d.0 ] }' % enabled],
+                   check=True, timeout=3, stdout=sp.DEVNULL)
+        data = render_samples(('FL', 'FR'), tone, 48000)
+        window = steady_window(data, 0, 'Music tone', 23040, 8192, 2)
+        db = 20 * math.log10(tone_peak(window, 3000) / 512)
+        if any(data[1::2]) or abs(db - gain) > .3:
+            raise AssertionError(('Music tone', enabled, db, gain))
+
+    # This band changes distinctly with the endpoint setting. Measure the file
+    # output to catch missing feedback, doubled volume and the wrong dB law.
+    tone = array.array('h', (round(.6 * 32768 * math.sin(math.tau * i * 656.25 / 48000))
+                             if c == 0 else 0 for i in range(32768) for c in range(2)))
+    for fader, gain in ((.75, -11.55), (.5, -4.40), (1, -19.28)):
+        sp.run(['wpctl', 'set-volume', target, str(fader)], check=True, timeout=3)
+        data = render_samples(('FL', 'FR'), tone, 48000)
+        window = steady_window(data, 0, 'Music endpoint', 23040, 8192, 2)
+        db = 20 * math.log10(tone_peak(window, 656.25) / (.6 * 32768 * fader**3))
+        if any(data[1::2]) or abs(db - gain) > .3:
+            raise AssertionError(('Music endpoint', fader, db, gain))
+    # Keep the sink running through the first live change after each start.
+    Path('silence.raw').write_bytes(bytes(48000 * 4 * 5))
+    player = launch('pw-play', '--raw', '--rate=48000', '--format=s16', '--channels=2',
+                    '--channel-map=FL,FR', '--target=' + SPEAKER, 'silence.raw')
+    wait_for(lambda: processor()['info']['state'] == 'running' and attenuation() == 0)
+    for volumes, control in (('0.125 0.125', 18.0625), ('0.125 0.5', 6), ('0.5 0', 6),
+                             ('0 0.00001', 75), ('1 1', 0)):
+        sp.run(['pw-cli', 'set-param', target, 'Props', '{ channelVolumes = [ ' + volumes + ' ] }'],
+               check=True, timeout=3, stdout=sp.DEVNULL)
+        wait_for(lambda: attenuation() == control)
+    stop(player)
+    read_output()
+    sp.run(['wpctl', 'set-mute', target, '1'], check=True, timeout=3)
+    if any(render_samples(('FL', 'FR'), tone, 48000)):
+        raise AssertionError('Music endpoint ignored mute')
+    sp.run(['wpctl', 'set-mute', target, '0'], check=True, timeout=3)
+
+
+def check_output(launch, *, peak_test=False, prime=False, volume_test=False, split=False, music=False):
     manager = launch('wireplumber', '-p', 'policy')
     pcm = 'pz13check' if prime else 'test'
     # Manual nodes bypass the ALSA monitor. Copy its speaker settings.
     settings = ''
-    if peak_test or split:
-        config = json.loads(sp.check_output(['spa-json-dump', SOURCE / '90-pz13-speaker-eq.conf']))
+    channels, position = (2, 'FL FR') if music else (4, 'FL AUX0 FR AUX1')
+    if peak_test or split or music:
+        profile = 'pz13-music.conf' if music else '90-pz13-speaker-eq.conf'
+        config = json.loads(sp.check_output(['spa-json-dump', SOURCE / profile]))
         rule, = config['monitor.alsa.rules']
         props = rule['actions']['update-props']
-        settings = ''.join(f'{key}={props[key]} ' for key in ('channelmix.max-volume', 'node.force-quantum'))
+        keys = ('channelmix.max-volume', 'node.force-quantum')
+        if music:
+            keys += ('node.pause-on-idle', 'pz13.music')
+        settings = ''.join(f'{key}={json.dumps(props[key])} ' for key in keys)
     desc = ('{ factory.name=api.alsa.pcm.sink api.alsa.path=' + pcm + ' media.class=Audio/Sink '
-            f'{settings}object.linger=true audio.format=S16LE audio.rate=48000 audio.channels=4 '
-            'audio.position=[ FL AUX0 FR AUX1 ] api.alsa.card.name="X1P42100-ASUS-ProArt-PZ13" '
+            f'{settings}object.linger=true audio.format=S16LE audio.rate=48000 audio.channels={channels} '
+            f'audio.position=[ {position} ] api.alsa.card.name="X1P42100-ASUS-ProArt-PZ13" '
             'device.profile.name="HiFi: Speaker: sink" node.name=' + SPEAKER + ' }')
     sp.run(['pw-cli', 'create-node', 'adapter', desc], check=True, timeout=3)
-    sink, = nodes(dump(), 'Audio/Sink')
+    sink, = [n for n in nodes(dump(), 'Audio/Sink') if n['info']['props'].get('node.name') == SPEAKER]
     if sink['info']['props'].get('api.alsa.path') != pcm:
         raise RuntimeError('Expected the private file sink')
 
-    def render_samples(layout, tone, rate, *, pulse=False, quantum=None):
+    # Async pw-play can disconnect before the graph consumes its last block.
+    # Synchronize only the unpadded test players with the virtual sink.
+    sync_player = dict(os.environ, PIPEWIRE_PROPS='{ node.async = false }')
+
+    def render_samples(layout, tone, rate, *, pulse=False, quantum=None, pad_end=True):
         pad = array.array(tone.typecode, [0]) * (rate // 4 * len(layout))
-        pcm = (pad + tone + pad).tobytes()
+        pcm = (pad + tone + pad if pad_end else pad + tone).tobytes()
         wait_for(lambda: any(o['type'].endswith(':Metadata') and
                              o['props'].get('metadata.name') == 'default' for o in dump()))
         if pulse:
@@ -105,29 +189,69 @@ def check_output(launch, *, peak_test=False, prime=False, volume_test=False, spl
                     'plain.wav'], check=True, timeout=6)
         else:
             fmt = {'h': 's16', 'f': 'f32'}[tone.typecode]
+            env = os.environ.copy() if pad_end else sync_player.copy()
+            if quantum:
+                env['PIPEWIRE_QUANTUM'] = quantum
             sp.run(['pw-play', '--raw', f'--rate={rate}', '--format=' + fmt, '--channels=' + str(len(layout)),
                     '--channel-map=' + ','.join(layout), '--latency=1024', '--target=' + SPEAKER, '-'],
-                   input=pcm, check=True, timeout=6,
-                   env=dict(os.environ, PIPEWIRE_QUANTUM=quantum) if quantum else None)
+                   input=pcm, check=True, timeout=6, env=env)
+        if not pad_end:
+            sink_file = Path('samples.raw')
+            end = sink_file.stat().st_size + 4800 * channels * 2
+            wait_for(lambda: sink_file.stat().st_size >= end)
         return read_output()
 
     def read_output():
         sp.run(['pw-cli', 'send-command', str(sink['id']), 'Suspend', '{}'],
                check=True, timeout=3, stdout=sp.DEVNULL)
-        wait_for(lambda: nodes(dump(), 'Audio/Sink')[0]['info']['state'] == 'suspended')
+        wait_for(lambda: any(n['id'] == sink['id'] and n['info']['state'] == 'suspended'
+                             for n in nodes(dump(), 'Audio/Sink')))
         # Dropping a client's clock request can reopen ALSA before Suspend.
         data = array.array('h')
         for samples in [Path('samples.raw'), *sorted(Path('.').glob('samples.raw.[0-9][0-9][0-9][0-9]'))]:
             part = array.array('h', samples.read_bytes())
             samples.unlink()
-            if len(part) % 4:
+            if len(part) % channels:
                 raise AssertionError('partial frame on speaker reopen')
             data.extend(part)
-        if not data or any(data[1::2]):
+        if not data or (not music and any(data[1::2])):
             raise AssertionError('missing frames or nonzero AUX slot')
         return data
 
-    if split:
+    def render_overlap(level):
+        players = []
+        for hz in (3000, 4500):
+            pcm = array.array('h', (round(level * math.sin(math.tau * i * hz / 48000))
+                                    for i in range(480) for _ in range(2)))
+            path = Path(f'{hz}.raw')
+            path.write_bytes((pcm * 125).tobytes())
+            players.append(launch('pw-play', '--raw', '--rate=48000', '--format=s16',
+                                  '--channels=2', '--channel-map=FL,FR', '--target=' + SPEAKER,
+                                  str(path)))
+        wait_for(lambda: sum(n['info']['state'] == 'running'
+                             for n in nodes(dump(), 'Stream/Output/Audio')
+                             if n['info']['props'].get('node.name') != 'pz13.music.output') == 2)
+        for player in players:
+            if player.wait(timeout=4):
+                raise AssertionError('overlapping playback failed')
+        if music:
+            # Keep advancing after both players exit, beyond the driver's 40 ms timeout.
+            sink_file = Path('samples.raw')
+            end = sink_file.stat().st_size + 9600 * channels * 2
+            wait_for(lambda: sink_file.stat().st_size >= end)
+        data = read_output()
+        if music and any(data[-2400 * channels:]):
+            raise AssertionError('nonzero speaker output in the idle gap')
+        return data
+
+    if music:
+        wait_for(lambda: any(o['type'].endswith(':Metadata') and
+                             o['props'].get('metadata.name') == 'default' for o in dump()))
+        check_music_volume(sink, render_samples, launch, read_output)
+    if split or music:
+        level = 512 if music else 30000
+        stride = channels // 2
+        stage = 'Music' if music else 'split'
         # Distinguish input resampling from re-instantiating the graph.
         # An activation failure can permanently remove this one stage.
         for clock, source in ((48000, 48000), (48000, 44100), (48000, 96000),
@@ -136,19 +260,43 @@ def check_output(launch, *, peak_test=False, prime=False, volume_test=False, spl
                 sp.run(['pw-metadata', '-n', 'settings', '0', 'clock.force-' + key, str(value)],
                        check=True, timeout=3, stdout=sp.DEVNULL)
             for side in (0, 1):
-                tone = array.array('h', (round(30000 * math.sin(math.tau * i * 3000 / source))
+                tone = array.array('h', (round(level * math.sin(math.tau * i * 3000 / source))
                                         if c == side else 0
                                         for i in range(source // 4) for c in range(2)))
                 data = render_samples(('FL', 'FR'), tone, source)
-                if clock != 48000:
+                # Both Music ports stay at 48 kHz even if the graph is resampled.
+                if split and clock != 48000:
                     if any(data):
-                        raise AssertionError(('split bypass', clock, side))
+                        raise AssertionError((stage, 'bypass', clock, side))
                     continue
-                if any(data[2 - 2 * side::4]):
+                if any(data[(1 - side) * stride::channels]):
                     raise AssertionError(('wrong speaker', source, side))
-                window = steady_window(data, 2 * side, 'split', 2400, 7200)
-                if abs(max(map(abs, window)) - 5847) > 10:
+                window = steady_window(data, side * stride, stage, 2400, 7200, channels)
+                if music:
+                    # Stereo Music alone gives 1048.03 counts with a 512-count tone.
+                    peak = tone_peak(window, 3000)
+                    if abs(peak - 1048) > 2:
+                        raise AssertionError(('Music missing or stacked with EQ', source, side, peak))
+                elif abs(max(map(abs, window)) - 5847) > 10:
                     raise AssertionError(('unexpected synthetic split level', source, side))
+        if music:
+            # Two full-scale streams must share the peak limit. Check both
+            # fundamentals and an intermodulation product of a clipped sum.
+            # Standalone Music with continuous state and 49 quiet blocks between plays.
+            for volume, first, second in ((1.0, 13658, 15424), (.5, 16370, 16306),
+                                          (1.25, 15207, 16806)):
+                sp.run(['wpctl', 'set-volume', str(sink['id']), str(volume)], check=True, timeout=3)
+                scale = min(volume, 1) ** 3
+                data = render_overlap(32767)
+                if max(map(abs, data)) > math.ceil(.9999 * 32768 * scale) + 1:
+                    raise AssertionError(('Music mixed peak', volume))
+                for slot in (0, 1):
+                    window = steady_window(data, slot, 'Music overlap', 12000, 24000, channels)
+                    peaks = [tone_peak(window, hz) / scale for hz in (3000, 4500, 1500)]
+                    # Allow for different start times of the two clients.
+                    if (not math.isclose(peaks[0], first, rel_tol=.05) or
+                            not math.isclose(peaks[1], second, rel_tol=.05) or peaks[2] > 100):
+                        raise AssertionError(('Music overlap or volume order', volume, slot, peaks))
         return
 
     if volume_test or peak_test:
@@ -184,7 +332,8 @@ def check_output(launch, *, peak_test=False, prime=False, volume_test=False, spl
 
         def play():
             return launch('pw-play', '--raw', '--rate=48000', '--format=s16', '--channels=2',
-                          '--channel-map=FL,FR', '--latency=480', '--target=' + SPEAKER, 'clip.raw')
+                          '--channel-map=FL,FR', '--latency=480', '--target=' + SPEAKER, 'clip.raw',
+                          env=sync_player)
 
         def state():
             return nodes(dump(), 'Audio/Sink')[0]['info']['state']
@@ -233,8 +382,14 @@ def check_output(launch, *, peak_test=False, prime=False, volume_test=False, spl
             hits = [i for i, x in enumerate(channel) if abs(x) > 10]
             a, b, c = [hits[0]] + [j for i, j in zip(hits, hits[1:]) if j - i > 300]
             cold, warm = channel[a:a+960], channel[c:c+960]
-            assert len(cold) == len(warm) == 960 and sum(abs(x) > 10 for x in cold) > 880
-            assert max(abs(x - y) for x, y in zip(cold, warm)) <= 1
+            # Both short plays can lose the same tail. The first repetition
+            # of the long play has identical input and no drain at frame 960.
+            reference = channel[b:b+960]
+            assert len(cold) == len(warm) == len(reference) == 960
+            assert sum(abs(x) > 10 for x in cold) > 880
+            for i, samples in enumerate(zip(cold, warm, reference)):
+                if max(samples) - min(samples) > 1:
+                    raise AssertionError(('startup', slot, i, samples))
             assert max(i for i in hits if i < c) - b >= 21 * 960 - 48
             assert len(channel) - hits[-1] > 4800 and not any(channel[-4800:])
 
@@ -329,21 +484,7 @@ def check_output(launch, *, peak_test=False, prime=False, volume_test=False, spl
 
         # Each player fits on its own. A per-stream limiter misses their sum.
         for level in (16384, 32767):
-            players = []
-            for hz in (3000, 4500):
-                pcm = array.array('h', (round(level * math.sin(math.tau * i * hz / 48000))
-                                        for i in range(480) for _ in range(2)))
-                path = Path(f'{hz}.raw')
-                path.write_bytes((pcm * 125).tobytes())
-                players.append(launch('pw-play', '--raw', '--rate=48000', '--format=s16',
-                                      '--channels=2', '--channel-map=FL,FR', '--target=' + SPEAKER,
-                                      str(path)))
-            wait_for(lambda: sum(n['info']['state'] == 'running'
-                                 for n in nodes(dump(), 'Stream/Output/Audio')) == 2)
-            for player in players:
-                if player.wait(timeout=4):
-                    raise AssertionError('overlapping playback failed')
-            data = read_output()
+            data = render_overlap(level)
             if max(map(abs, data)) > 29525:
                 raise AssertionError('mixed peak exceeded the ceiling')
             for slot in (0, 2):
@@ -488,13 +629,13 @@ def exercise(mode):
     if Path(os.environ['PIPEWIRE_RUNTIME_DIR']) != Path.cwd() or Path('pipewire-0').exists():
         raise RuntimeError('Expected a fresh private PipeWire directory')
     with ExitStack() as stack:
-        def launch(*command, stdin=None):
-            proc = sp.Popen(command, stdin=stdin)
+        def launch(*command, stdin=None, env=None):
+            proc = sp.Popen(command, stdin=stdin, env=env)
             stack.callback(stop, proc)
             return proc
 
         file_sink = mode in ('--private-eq', '--private-peak', '--private-prime', '--private-volume',
-                             '--private-split')
+                             '--private-split', '--private-music')
         if file_sink:
             if any(os.access(p, os.R_OK) or os.access(p, os.W_OK)
                    for p in Path('/dev/snd').glob('*') if not p.is_dir()):
@@ -508,12 +649,15 @@ def exercise(mode):
         wait_for(Path('pipewire-0').is_socket)
         if file_sink:
             return check_output(launch, peak_test=mode == '--private-peak', prime=mode == '--private-prime',
-                                volume_test=mode == '--private-volume', split=mode == '--private-split')
+                                volume_test=mode == '--private-volume', split=mode == '--private-split',
+                                music=mode == '--private-music')
+        smart = mode == '--private-smart'
         for name in (SPEAKER, 'alsa_output.usb-test'):
-            position = 'FL AUX0 FR AUX1' if name == SPEAKER else 'FL FR'
+            position = 'FL AUX0 FR AUX1' if name == SPEAKER and not smart else 'FL FR'
+            marker = 'pz13.music=true audio.channels=2 ' if smart and name == SPEAKER else ''
             priority = 1000 if name == SPEAKER else 100
             props = ('{ factory.name=support.null-audio-sink media.class=Audio/Sink '
-                     f'object.linger=true priority.session={priority} audio.position=[ {position} ] '
+                     f'object.linger=true {marker}priority.session={priority} audio.position=[ {position} ] '
                      'api.alsa.card.name="X1P42100-ASUS-ProArt-PZ13" '
                      'device.profile.name="HiFi: Speaker: sink" node.name=' + name + ' }')
             sp.run(['pw-cli', 'create-node', 'adapter', props], check=True, timeout=3)
@@ -524,9 +668,13 @@ def exercise(mode):
         def select(name):
             sp.run(['wpctl', 'set-default', str(sinks[name])], check=True, timeout=3)
 
+        def players(graph):
+            return [n for n in nodes(graph, 'Stream/Output/Audio')
+                    if n['info']['props'].get('node.name') != 'pz13.music.output']
+
         def linked(channels=None):
             graph = dump()
-            streams = nodes(graph, 'Stream/Output/Audio')
+            streams = players(graph)
             if len(streams) != 1:
                 return False
             stream, = streams
@@ -535,17 +683,27 @@ def exercise(mode):
                 if stream['id'] != stream_id or not any(
                         f.get('mediaSubtype') == 'raw' and f.get('channels') == channels for f in formats):
                     return False
-            destinations = {o['info']['input-node-id'] for o in graph
-                            if o['type'].endswith(':Link') and o['info']['state'] == 'active'
-                            and o['info']['output-node-id'] == stream['id']}
+            links = {(o['info']['output-node-id'], o['info']['input-node-id']) for o in graph
+                     if o['type'].endswith(':Link') and o['info']['state'] == 'active'}
+            destination = sinks[target]
+            if smart:
+                by_name = {o['info']['props'].get('node.name'): o['id'] for o in graph
+                           if o['type'].endswith(':Node')}
+                output = by_name.get('pz13.music.output')
+                if any((a == output) != (b == sinks[SPEAKER]) for a, b in links):
+                    raise AssertionError('Music bypass or wrong output')
+                if target == SPEAKER:
+                    if (output, sinks[SPEAKER]) not in links:
+                        return False
+                    destination = by_name.get('pz13.music.input')
             for param in stream['info']['params'].get('Props', []):
                 values = param.get('params', [])
                 if 'channelmix.normalize' in values:
                     value = values[values.index('channelmix.normalize') + 1]
-                    return destinations == {sinks[target]} and value is expected
+                    return {b for a, b in links if a == stream['id']} == {destination} and value is expected
             return False
 
-        if mode != '--private':
+        if mode not in ('--private', '--private-smart'):
             choices = mode == '--private-choices'
             fallback = mode == '--private-fallback'
             encoded = mode == '--private-encoded'
@@ -626,7 +784,7 @@ def exercise(mode):
                               '--channel-map=' + layout, *options, '-', stdin=silence)
                 if manager is None:
                     # Exercise the first link before any default-device change.
-                    wait_for(lambda: nodes(dump(), 'Stream/Output/Audio'))
+                    wait_for(lambda: players(dump()))
                     manager = launch('wireplumber', '-p', 'policy')
                 if layout == surround:
                     # Keep the player alive across a policy restart and the next move.
@@ -640,10 +798,23 @@ def exercise(mode):
                     expected = (target == SPEAKER and layout == surround) if override is None else override
                     wait_for(linked)
                 stop(proc)
-                wait_for(lambda: not nodes(dump(), 'Stream/Output/Audio'))
+                wait_for(lambda: not players(dump()))
                 for obj in dump():
                     if obj['type'].endswith(':Metadata'):
                         assert all(m['key'] != 'pz13.downmix' for m in obj.get('metadata', []))
+
+
+class Capture(unittest.TestCase):
+    def test_unaligned_gap(self):
+        for gap in (47, 48, 256):
+            samples = [0] * 7 + [120] * 36 + [-9] * gap + [10] * 32
+            data = [value for sample in samples for value in (180, sample)]
+            if gap < 48:
+                self.assertEqual(steady_window(data, 1, 'tone', 5, 63 + gap, 2), samples[12:])
+            else:
+                with self.assertRaises(AssertionError) as error:
+                    steady_window(data, 1, 'tone', 5, 63 + gap, 2)
+                self.assertEqual(error.exception.args[0], ('tone', 1, 'quiet frames', gap, 'at frame', 43))
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS), 'requires PipeWire and WirePlumber tools')
@@ -677,6 +848,12 @@ class Downmix(unittest.TestCase):
         self.run_policy('--private-peak')
         self.run_policy('--private-peak', suffix='.2')
 
+    @unittest.skipUnless(shutil.which('pw-metadata') and not Path('/dev/snd').exists(),
+                         'requires pw-metadata and a sandbox without audio devices')
+    def test_music_output(self):
+        self.require_ladspa()
+        self.run_policy('--private-music', '--private-smart')
+
     @unittest.skipIf(Path('/dev/snd').exists(), 'requires a sandbox without audio devices')
     def test_filter_output(self):
         self.run_policy('--private-eq')
@@ -709,6 +886,14 @@ class Downmix(unittest.TestCase):
                 dest = wp / ('scripts' if filename.endswith('.lua') else 'wireplumber.conf.d')
                 dest.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(SOURCE / filename, dest / filename)
+            if '--private-music' in modes:
+                shutil.copyfile(SOURCE / 'pz13-music.lua', wp / 'scripts/pz13-music.lua')
+                plugin = Path(d, 'pz13-music.so')
+                sp.run(['cc', '-std=c11', '-O2', '-fPIC', '-shared', SOURCE / 'pz13-music.c',
+                        '-lm', '-o', plugin], check=True, timeout=20)
+                profile = (SOURCE / 'pz13-music.conf').read_text()
+                (wp / 'wireplumber.conf.d/95-pz13-music.conf').write_text(
+                    profile.replace('/usr/local/lib/ladspa/pz13-music.so', str(plugin)))
             if '--private-prime' in modes:
                 shutil.copyfile(SOURCE / 'pz13-prime.lua', wp / 'scripts/pz13-prime.lua')
                 rule = (wp / 'wireplumber.conf.d/93-pz13-downmix.conf').read_text()
@@ -763,7 +948,7 @@ class Downmix(unittest.TestCase):
 if __name__ == '__main__' and len(sys.argv) == 2 and sys.argv[1] in (
         '--private', '--private-format', '--private-fallback', '--private-choices',
         '--private-encoded', '--private-eq', '--private-peak', '--private-prime', '--private-volume',
-        '--private-split'):
+        '--private-split', '--private-music', '--private-smart'):
     exercise(sys.argv[1])
 elif __name__ == '__main__':
     unittest.main()

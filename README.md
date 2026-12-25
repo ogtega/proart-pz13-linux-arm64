@@ -11,7 +11,13 @@ machine dumps, user data, and bootable binaries are not included.
 
 ## Current status
 
-The recorded suspend campaign was completed on **October 22, 2026**. Image85 with
+On **December 19, 2026**, a [combined test build](docs/build-validation.md#december-19-2026-combined-sleep-and-microphone-kernel)
+completed two lid-triggered s2idle cycles on one boot. Deep residency,
+Wi-Fi transfers and three-channel microphone capture were verified on
+battery and after connecting the charger. Repeated boots and long-term
+battery drain remain untested on this build.
+
+An earlier suspend campaign finished on **October 22, 2026**. Image85 with
 the p11 device tree completed six real sleep/wake cycles across three fresh
 boots with Wake-on-Wi-Fi disabled. Power-button and touchpad wake were observed.
 Wi-Fi wake remains unreliable, and a separate intermittent suspend-entry reset
@@ -35,6 +41,7 @@ establish suspend reliability or complete Ubuntu Snap compatibility.
 
 ## Start here
 
+- [Built-in speaker tuning with stock PipeWire](userspace/README.md#speaker-processing-on-stock-pipewire)
 - [Build and development workflow](docs/development.md)
 - [Build validation record](docs/build-validation.md)
 - [Instructions for future agents](AGENTS.md)

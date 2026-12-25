@@ -1,0 +1,266 @@
+Subject: [RFC PATCH] ASoC: qcom: block PZ13 speaker retries after a stream error
+
+Return the first shutdown error while still attempting deprepare.
+Reject an invalid runtime before using it. ASoC may mark the link
+free even when shutdown fails, so retain that failure on the card.
+Check both startup and prepare because a retry can skip startup.
+Treat failure of the SoundWire prepare or enable step as uncertain
+too. A channel-map error before that step remains retryable.
+
+Only the PZ13 WSA playback link blocks later starts. The shared
+helper also reports teardown errors to its other callers. The card
+flag cannot establish electrical shutdown, stop an already running
+backend or survive a new card allocation. No automatic recovery.
+
+Review only, against the aggregate, outside the series. Tested with
+simulated failures only. No amplifier setting or gain change.
+
+SPDX-License-Identifier: GPL-2.0
+Copyright (c) 2018-2023, Linaro Limited.
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Limited
+---
+diff --git a/sound/soc/qcom/sdw.c b/sound/soc/qcom/sdw.c
+index 6576b47..844c853 100644
+--- a/sound/soc/qcom/sdw.c
++++ b/sound/soc/qcom/sdw.c
+@@ -126,40 +126,42 @@ EXPORT_SYMBOL_GPL(qcom_snd_sdw_startup);
+ int qcom_snd_sdw_prepare(struct snd_pcm_substream *substream,
+ 			 bool *stream_prepared)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sdw_stream_runtime *sruntime;
+ 	int ret;
+ 
+ 
+ 	if (!qcom_snd_is_sdw_dai(cpu_dai->id))
+ 		return 0;
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
++	if (IS_ERR(sruntime))
++		return PTR_ERR(sruntime);
+ 	if (!sruntime)
+-		return 0;
++		return *stream_prepared ? -ENODEV : 0;
+ 
+ 	if (*stream_prepared)
+ 		return 0;
+ 
+ 	ret = sdw_prepare_stream(sruntime);
+ 	if (ret)
+ 		return ret;
+ 
+ 	/**
+ 	 * NOTE: there is a strict hw requirement about the ordering of port
+ 	 * enables and actual WSA881x PA enable. PA enable should only happen
+ 	 * after soundwire ports are enabled if not DC on the line is
+ 	 * accumulated resulting in Click/Pop Noise
+ 	 * PA enable/mute are handled as part of codec DAPM and digital mute.
+ 	 */
+ 
+ 	ret = sdw_enable_stream(sruntime);
+ 	if (ret) {
+ 		sdw_deprepare_stream(sruntime);
+ 		return ret;
+ 	}
+ 	*stream_prepared  = true;
+ 
+ 	return ret;
+ }
+@@ -188,28 +190,30 @@ EXPORT_SYMBOL_GPL(qcom_snd_sdw_get_stream);
+ void qcom_snd_sdw_shutdown(struct snd_pcm_substream *substream)
+ {
+ 	struct sdw_stream_runtime *sruntime = qcom_snd_sdw_get_stream(substream);
+ 
+-	sdw_release_stream(sruntime);
++	if (!IS_ERR_OR_NULL(sruntime))
++		sdw_release_stream(sruntime);
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_shutdown);
+ 
+ int qcom_snd_sdw_hw_free(struct snd_pcm_substream *substream, bool *stream_prepared)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sdw_stream_runtime *sruntime;
++	int ret, deprepare;
+ 
+-	if (!qcom_snd_is_sdw_dai(cpu_dai->id))
++	if (!qcom_snd_is_sdw_dai(cpu_dai->id) || !*stream_prepared)
+ 		return 0;
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
+-	if (sruntime && *stream_prepared) {
+-		sdw_disable_stream(sruntime);
+-		sdw_deprepare_stream(sruntime);
+-		*stream_prepared = false;
+-	}
++	*stream_prepared = false;
++	if (IS_ERR_OR_NULL(sruntime))
++		return sruntime ? PTR_ERR(sruntime) : -ENODEV;
+ 
+-	return 0;
++	ret = sdw_disable_stream(sruntime);
++	deprepare = sdw_deprepare_stream(sruntime);
++	return ret ?: deprepare;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_hw_free);
+ MODULE_DESCRIPTION("Qualcomm ASoC SoundWire helper functions");
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index c81df41..a3ad96c 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -1,16 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2023, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/pcm.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ 
+ #include "common.h"
+ #include "qdsp6/q6afe.h"
+ #include "qdsp6/q6dsp-common.h"
+ #include "sdw.h"
+@@ -18,9 +19,10 @@
+ struct x1e80100_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+ 	struct snd_soc_card *card;
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	bool jack_setup;
++	bool speaker_fault;
+ };
+ 
+ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+@@ -120,46 +122,89 @@ static int x1e80100_snd_hw_map_channels(unsigned int *ch_map, int num)
+ 	return 0;
+ }
+ 
++static bool x1e80100_pz13_speaker(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++
++	return substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
++	       snd_soc_rtd_to_cpu(rtd, 0)->id == WSA_CODEC_DMA_RX_0 &&
++	       of_machine_is_compatible("asus,proart-pz13");
++}
++
++static int x1e80100_snd_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (data->speaker_fault && x1e80100_pz13_speaker(substream))
++		return -EIO;
++
++	return qcom_snd_sdw_startup(substream);
++}
++
++static void x1e80100_speaker_fault(struct x1e80100_snd_data *data, int ret)
++{
++	/* ASoC can mark the backend free even when SoundWire teardown failed. */
++	if (!data->speaker_fault)
++		dev_err(data->card->dev, "PZ13 speaker stream blocked after error %d\n", ret);
++	data->speaker_fault = true;
++}
++
+ static int x1e80100_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	unsigned int channels = substream->runtime->channels;
+ 	unsigned int rx_slot[4];
++	bool speaker = x1e80100_pz13_speaker(substream);
+ 	int ret;
+ 
++	if (speaker && data->speaker_fault)
++		return -EIO;
++
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
+ 		ret = x1e80100_snd_hw_map_channels(rx_slot, channels);
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
+ 						  channels, rx_slot);
+ 		if (ret)
+ 			return ret;
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ 
+-	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
++	ret = qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
++	if (speaker && (ret || !data->stream_prepared[cpu_dai->id])) {
++		ret = ret ?: -ENODEV;
++		x1e80100_speaker_fault(data, ret);
++	}
++
++	return ret;
+ }
+ 
+ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int ret;
++
++	ret = qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
++	if (ret && x1e80100_pz13_speaker(substream))
++		x1e80100_speaker_fault(data, ret);
+ 
+-	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
++	return ret;
+ }
+ 
+ static const struct snd_soc_ops x1e80100_be_ops = {
+-	.startup = qcom_snd_sdw_startup,
++	.startup = x1e80100_snd_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,
+ };
+@@ -181,29 +226,30 @@ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+ static int x1e80100_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+ 	struct x1e80100_snd_data *data;
+ 	struct device *dev = &pdev->dev;
+ 	int ret;
+ 
+ 	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
+ 	if (!card)
+ 		return -ENOMEM;
+ 	/* Allocate the private data */
+ 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	data->card = card;
+ 	card->owner = THIS_MODULE;
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
+ 
+ 	ret = qcom_snd_parse_of(card);
+ 	if (ret)
+ 		return ret;
+ 
+ 	card->driver_name = of_device_get_match_data(dev);
+ 	x1e80100_add_be_ops(card);
+ 
+ 	return devm_snd_soc_register_card(dev, card);
+ }

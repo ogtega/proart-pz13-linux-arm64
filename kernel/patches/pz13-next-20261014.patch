@@ -1,3 +1,10 @@
+The ath12k scan priority hunk is from the following patch.
+From: Uriah Welcome <uriah@uriah.dev>
+Subject: wifi: ath12k: set cmd->scan_priority in ath12k_wmi_send_scan_start_cmd()
+Link: https://lore.kernel.org/ath12k/20261208125130.274961-1-uriah@uriah.dev/
+Fixes: 591de41d7008 ("wifi: ath12k: add 11d scan offload support")
+Signed-off-by: Uriah Welcome <uriah@uriah.dev>
+
 diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
 index 121ca557c..2ce50c608 100644
 --- a/Documentation/devicetree/bindings/arm/qcom.yaml
@@ -349,7 +356,7 @@ index 4e19a0c4d..69b337302 100644
  	{ .driver_data = MT_CLS_SERIAL,
  		MT_USB_DEVICE(USB_VENDOR_ID_ATMEL,
 diff --git a/drivers/media/i2c/ov13858.c b/drivers/media/i2c/ov13858.c
-index 5a49fa0ec..240fd629a 100644
+index 5a49fa0ec..d5d75776c 100644
 --- a/drivers/media/i2c/ov13858.c
 +++ b/drivers/media/i2c/ov13858.c
 @@ -3,9 +3,12 @@
@@ -365,6 +372,15 @@ index 5a49fa0ec..240fd629a 100644
  #include <media/v4l2-ctrls.h>
  #include <media/v4l2-device.h>
  #include <media/v4l2-event.h>
+@@ -63,7 +66,7 @@
+ /* Analog gain control */
+ #define OV13858_REG_ANALOG_GAIN		0x3508
+ #define OV13858_ANA_GAIN_MIN		0
+-#define OV13858_ANA_GAIN_MAX		0x1fff
++#define OV13858_ANA_GAIN_MAX		0x07c0	/* 15.5x, higher codes wrap */
+ #define OV13858_ANA_GAIN_STEP		1
+ #define OV13858_ANA_GAIN_DEFAULT	0x80
+ 
 @@ -1034,9 +1037,17 @@ static const struct ov13858_mode supported_modes[] = {
  	}
  };
@@ -624,36 +640,6 @@ index c54185c93..64e39903c 100644
  	{ .compatible = "qcom,glymur-camss", .data = &x1e80100_resources },
  	{ }
  };
-diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
-index 25987bc58..fbfffbaa3 100644
---- a/drivers/net/wireless/ath/ath12k/core.c
-+++ b/drivers/net/wireless/ath/ath12k/core.c
-@@ -1501,7 +1501,7 @@ void ath12k_core_halt(struct ath12k *ar)
- 
- 	ath12k_mac_scan_finish(ar);
- 	ath12k_mac_peer_cleanup_all(ar);
--	cancel_delayed_work_sync(&ar->scan.timeout);
-+	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
- 	cancel_work_sync(&ar->regd_update_work);
- 	cancel_work_sync(&ar->regd_channel_update_work);
- 	cancel_work_sync(&ab->rfkill_work);
-@@ -2312,7 +2312,15 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
- 	if (!ab->workqueue)
- 		goto err_sc_free;
- 
--	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
-+	/*
-+	 * Only carries reset_work. Freezable so a firmware crash seen during
-+	 * system suspend/resume (MHI IRQs are NO_SUSPEND) is recovered after
-+	 * thaw, not by power-cycling the target mid-transition.
-+	 * Reset is not a memory reclaim path and waits on MHI's non-reclaim
-+	 * workqueue, so this queue must not advertise WQ_MEM_RECLAIM.
-+	 */
-+	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
-+						    WQ_FREEZABLE);
- 	if (!ab->workqueue_aux)
- 		goto err_free_wq;
- 
 diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
 index 99d71dab7..5a608bbfa 100644
 --- a/drivers/net/wireless/ath/ath12k/core.h
@@ -1267,17 +1253,17 @@ index 465e5d231..991fb80dc 100644
  }
  
 diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
-index 6e0c5fb10..d6bfb1bb0 100644
+index 6e0c5fb10..ad99ddfc5 100644
 --- a/drivers/soundwire/qcom.c
 +++ b/drivers/soundwire/qcom.c
-@@ -1794,13 +1794,18 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+@@ -1794,13 +1794,19 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
  {
  	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
  	int ret;
 +	bool frame_ready;
 +	unsigned long enumerated;
  
-+	dev_info(dev, "audio-pm: resume begin clock_stop=%d ee=%u\n",
++	dev_dbg(dev, "audio-pm: resume begin clock_stop=%d ee=%u\n",
 +		 !ctrl->clock_stop_not_supported, ctrl->ee);
  	if (ctrl->wake_irq > 0) {
  		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
@@ -1286,17 +1272,18 @@ index 6e0c5fb10..d6bfb1bb0 100644
  
 -	clk_prepare_enable(ctrl->hclk);
 +	ret = clk_prepare_enable(ctrl->hclk);
-+	dev_info(dev, "audio-pm: hclk enable -> %d\n", ret);
++	if (ret)
++		dev_err(dev, "audio-pm: hclk enable failed: %d\n", ret);
  
  	if (ctrl->clock_stop_not_supported) {
  		reinit_completion(&ctrl->enumeration);
-@@ -1810,16 +1815,20 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+@@ -1810,16 +1816,21 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
  		qcom_swrm_init(ctrl);
  
  		usleep_range(100, 105);
 -		if (!swrm_wait_for_frame_gen_enabled(ctrl))
 +		frame_ready = swrm_wait_for_frame_gen_enabled(ctrl);
-+		dev_info(dev, "audio-pm: frame ready=%d\n", frame_ready);
++		dev_dbg(dev, "audio-pm: frame ready=%d\n", frame_ready);
 +		if (!frame_ready)
  			dev_err(ctrl->dev, "link failed to connect\n");
  
@@ -1310,285 +1297,62 @@ index 6e0c5fb10..d6bfb1bb0 100644
  	} else {
 -		reset_control_reset(ctrl->audio_cgcr);
 +		ret = reset_control_reset(ctrl->audio_cgcr);
-+		dev_info(dev, "audio-pm: audio reset -> %d\n", ret);
++		if (ret)
++			dev_err(dev, "audio-pm: audio reset failed: %d\n", ret);
  
  		if (ctrl->version == SWRM_VERSION_1_7_0) {
  			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
-@@ -1847,14 +1856,18 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+@@ -1847,14 +1858,18 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
  				ctrl->intr_mask);
  
  		usleep_range(100, 105);
 -		if (!swrm_wait_for_frame_gen_enabled(ctrl))
 +		frame_ready = swrm_wait_for_frame_gen_enabled(ctrl);
-+		dev_info(dev, "audio-pm: frame ready=%d\n", frame_ready);
++		dev_dbg(dev, "audio-pm: frame ready=%d\n", frame_ready);
 +		if (!frame_ready)
  			dev_err(ctrl->dev, "link failed to connect\n");
  
  		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
-+		dev_info(dev, "audio-pm: exit clock stop -> %d\n", ret);
++		dev_dbg(dev, "audio-pm: exit clock stop -> %d\n", ret);
  		if (ret < 0)
  			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
  	}
  
-+	dev_info(dev, "audio-pm: resume end\n");
++	dev_dbg(dev, "audio-pm: resume end\n");
  	return 0;
  }
  
-@@ -1863,6 +1876,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+@@ -1863,6 +1878,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
  	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
  	int ret;
  
-+	dev_info(dev, "audio-pm: suspend begin\n");
++	dev_dbg(dev, "audio-pm: suspend begin\n");
  	swrm_wait_for_wr_fifo_done(ctrl);
  	if (!ctrl->clock_stop_not_supported) {
  		/* Mask bus clash interrupt */
-@@ -1875,12 +1889,14 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+@@ -1875,12 +1891,14 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
  				ctrl->intr_mask);
  		/* Prepare slaves for clock stop */
  		ret = sdw_bus_prep_clk_stop(&ctrl->bus);
-+		dev_info(dev, "audio-pm: prepare clock stop -> %d\n", ret);
++		dev_dbg(dev, "audio-pm: prepare clock stop -> %d\n", ret);
  		if (ret < 0 && ret != -ENODATA) {
  			dev_err(dev, "prepare clock stop failed %d", ret);
  			return ret;
  		}
  
  		ret = sdw_bus_clk_stop(&ctrl->bus);
-+		dev_info(dev, "audio-pm: clock stop -> %d\n", ret);
++		dev_dbg(dev, "audio-pm: clock stop -> %d\n", ret);
  		if (ret < 0 && ret != -ENODATA) {
  			dev_err(dev, "bus clock stop failed %d", ret);
  			return ret;
-@@ -1896,6 +1912,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+@@ -1896,6 +1914,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
  			enable_irq(ctrl->wake_irq);
  	}
  
-+	dev_info(dev, "audio-pm: suspend end\n");
++	dev_dbg(dev, "audio-pm: suspend end\n");
  	return 0;
  }
  
-diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
-index ac68b4218..486e73b68 100644
---- a/drivers/usb/dwc3/dwc3-qcom.c
-+++ b/drivers/usb/dwc3/dwc3-qcom.c
-@@ -85,6 +85,9 @@ struct dwc3_qcom {
- 	struct icc_path		*icc_path_apps;
- 
- 	enum usb_role		current_role;
-+
-+	struct phy		*usb3_phy;	/* set while USB3 waits for a DP-only switch */
-+	struct delayed_work	mux_watch;
- };
- 
- #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
-@@ -419,6 +422,60 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
- 	return IRQ_HANDLED;
- }
- 
-+static struct platform_driver dwc3_qcom_driver;
-+
-+/*
-+ * The Type-C mux state comes from the pmic_glink altmode worker, not from a
-+ * driver bind, so nothing re-triggers deferred probing when it arrives: retry
-+ * our unbound controllers ourselves while waiting for it.
-+ */
-+static void dwc3_qcom_retry_probe(struct work_struct *work)
-+{
-+	WARN_ON_ONCE(driver_attach(&dwc3_qcom_driver.driver));
-+}
-+static DECLARE_DELAYED_WORK(dwc3_qcom_retry_work, dwc3_qcom_retry_probe);
-+
-+struct dwc3_qcom_reprobe {
-+	struct work_struct	work;
-+	struct device		*dev;
-+};
-+
-+static void dwc3_qcom_reprobe_work(struct work_struct *work)
-+{
-+	struct dwc3_qcom_reprobe *rp = container_of(work, struct dwc3_qcom_reprobe, work);
-+
-+	WARN_ON_ONCE(device_reprobe(rp->dev));
-+	put_device(rp->dev);
-+	kfree(rp);
-+}
-+
-+/*
-+ * The ADSP can report a DP sink as USB3 first and DP-only up to ~20 s later
-+ * (PZ13 NanoKVM: USB3 chosen at ~23 s, DP pin C later). The PHY then powers
-+ * the USB3 PCS and its pipe clock off under the running controller, and the
-+ * port loses USB2 as well until the controller is re-probed with UTMI as pipe
-+ * clock. Do that re-probe ourselves, from a work item outside our own remove().
-+ */
-+static void dwc3_qcom_mux_watch(struct work_struct *work)
-+{
-+	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, mux_watch.work);
-+	struct dwc3_qcom_reprobe *rp;
-+
-+	/* ponytail: 1 s poll of the PHY's cached mode; a typec notifier if it ever matters */
-+	if (phy_validate(qcom->usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) != -EBUSY) {
-+		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
-+		return;
-+	}
-+
-+	rp = kzalloc(sizeof(*rp), GFP_KERNEL);
-+	if (!rp)
-+		return;
-+	dev_info(qcom->dev, "USB3 PHY taken by DP, re-probing with UTMI as pipe clock\n");
-+	INIT_WORK(&rp->work, dwc3_qcom_reprobe_work);
-+	rp->dev = get_device(qcom->dev);
-+	queue_work(system_freezable_wq, &rp->work);
-+}
-+
- static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
- {
- 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
-@@ -612,6 +669,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
- 	struct dwc3_probe_data	probe_data = {};
- 	struct device		*dev = &pdev->dev;
- 	struct dwc3_qcom	*qcom;
-+	struct phy		*usb3_phy = NULL;
- 	struct resource		res;
- 	struct resource		*r;
- 	int			ret;
-@@ -624,6 +682,46 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
- 
- 	qcom->dev = &pdev->dev;
- 
-+	/*
-+	 * Disable pipe_clk requirement if specified. Used when dwc3
-+	 * operates without SSPHY and only HS/FS/LS modes are supported.
-+	 */
-+	ignore_pipe_clk = device_property_read_bool(dev,
-+				"qcom,select-utmi-as-pipe-clk");
-+	if (!ignore_pipe_clk) {
-+		/*
-+		 * Same when the Type-C port's lanes are all owned by DP at probe
-+		 * time: the combo PHY then has no USB3 PCS and no pipe clock, and
-+		 * the core soft reset in dwc3_core_probe() (not re-entrant) would
-+		 * time out. Errors are left to the core's own PHY lookup.
-+		 *
-+		 * Until the ADSP reports a definite mux state for the port, do not
-+		 * guess (USB3 on a DP-only PHY loses the port, UTMI caps it at
-+		 * high-speed for the session): stay unbound. An empty port is
-+		 * never reported, so it probes when something is plugged in; an
-+		 * occupied port is reported ~22-37 s after boot. Checked before
-+		 * any reset or clock is touched, so the retries are cheap: every
-+		 * 100 ms during boot, then every second.
-+		 */
-+		usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
-+
-+		ret = IS_ERR_OR_NULL(usb3_phy) ? 0 :
-+		      phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL);
-+		if (ret == -EPROBE_DEFER) {
-+			bool booting = ktime_get_boottime_seconds() < 45;
-+
-+			schedule_delayed_work(&dwc3_qcom_retry_work,
-+					      msecs_to_jiffies(booting ? 100 : 1000));
-+			return dev_err_probe(dev, ret, booting ?
-+					     "Type-C mux state of usb3-phy not yet known\n" :
-+					     "no Type-C partner reported, waiting for a plug\n");
-+		}
-+		if (ret == -EBUSY) {
-+			dev_info(dev, "USB3 PHY owned by DP, using UTMI as pipe clock, high-speed only\n");
-+			ignore_pipe_clk = true;
-+		}
-+	}
-+
- 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
- 	if (IS_ERR(qcom->resets)) {
- 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
-@@ -674,12 +772,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
- 		goto clk_disable;
- 	}
- 
--	/*
--	 * Disable pipe_clk requirement if specified. Used when dwc3
--	 * operates without SSPHY and only HS/FS/LS modes are supported.
--	 */
--	ignore_pipe_clk = device_property_read_bool(dev,
--				"qcom,select-utmi-as-pipe-clk");
- 	if (ignore_pipe_clk)
- 		dwc3_qcom_select_utmi_clk(qcom);
- 
-@@ -705,8 +797,37 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
- 	probe_data.res = &res;
- 	probe_data.ignore_clocks_and_resets = true;
- 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
-+	/*
-+	 * Must precede dwc3_core_probe(): the core samples
-+	 * device_may_wakeup(dwc->sysdev) into dwc->sys_wakeup (core.c) and
-+	 * dwc3_host_init() only propagates wakeup to the xHCI platform device
-+	 * when that flag is set. Enabling wakeup afterwards left
-+	 * xhci-hcd.N.auto with wakeup=disabled on the ASUS ProArt PZ13, so
-+	 * xhci_suspend() cleared every port wake bit and the pogo keyboard
-+	 * (0b05:1b6e on usb_mp) could never wake the host from s2idle.
-+	 */
-+	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
-+	device_init_wakeup(&pdev->dev, wakeup_source);
-+
- 	ret = dwc3_core_probe(&probe_data);
- 	if (ret)  {
-+		/*
-+		 * phy_validate() said USB3 above, but the ADSP's first definite
-+		 * report for a DP sink can be USB3_ONLY, with DP-only following
-+		 * a few ms later: when that switch lands inside
-+		 * dwc3_core_probe(), the PHY stops the pipe clock and the core
-+		 * soft reset times out ("DWC3 controller soft reset failed",
-+		 * PZ13 boot d1e9ad08 at 38.58 s). The PHY has latched DP-only
-+		 * by now, so defer and retry: the next probe picks UTMI. Not
-+		 * left to the deferred-probe machinery, which only retries on
-+		 * an unrelated bind.
-+		 */
-+		if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
-+		    phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) == -EBUSY) {
-+			dev_warn(dev, "USB3 PHY taken by DP during core init, retrying with UTMI\n");
-+			schedule_delayed_work(&dwc3_qcom_retry_work, msecs_to_jiffies(100));
-+			ret = -EPROBE_DEFER;
-+		}
- 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
- 		goto clk_disable;
- 	}
-@@ -715,8 +836,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
- 	if (ret)
- 		goto remove_core;
- 
--	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
--	device_init_wakeup(&pdev->dev, wakeup_source);
-+	INIT_DELAYED_WORK(&qcom->mux_watch, dwc3_qcom_mux_watch);
-+	if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
-+	    of_property_present(usb3_phy->dev.parent->of_node, "mode-switch")) {
-+		qcom->usb3_phy = usb3_phy;
-+		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
-+	}
- 
- 	qcom->is_suspended = false;
- 
-@@ -735,6 +860,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
- 	struct dwc3 *dwc = platform_get_drvdata(pdev);
- 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
- 
-+	cancel_delayed_work_sync(&qcom->mux_watch);
- 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
- 		return;
- 
-@@ -855,7 +981,18 @@ static struct platform_driver dwc3_qcom_driver = {
- 	},
- };
- 
--module_platform_driver(dwc3_qcom_driver);
-+static int __init dwc3_qcom_init(void)
-+{
-+	return platform_driver_register(&dwc3_qcom_driver);
-+}
-+module_init(dwc3_qcom_init);
-+
-+static void __exit dwc3_qcom_exit(void)
-+{
-+	platform_driver_unregister(&dwc3_qcom_driver);
-+	cancel_delayed_work_sync(&dwc3_qcom_retry_work);
-+}
-+module_exit(dwc3_qcom_exit);
- 
- MODULE_LICENSE("GPL v2");
- MODULE_DESCRIPTION("DesignWare DWC3 QCOM Glue Driver");
 diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
 index 5aab8ab9f..51e365da5 100644
 --- a/drivers/usb/typec/ucsi/ucsi.c
@@ -1653,11 +1417,68 @@ index 7cddf1027..a2ef52f42 100644
  
  struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
  						       unsigned int id,
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 03d6434a4..c0b209efc 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -206,7 +206,6 @@ enum {
+ struct va_macro {
+ 	struct device *dev;
+ 	unsigned long active_ch_mask[VA_MACRO_MAX_DAIS];
+-	unsigned long active_ch_cnt[VA_MACRO_MAX_DAIS];
+ 	u16 dmic_clk_div;
+ 	bool has_swr_master;
+ 	bool has_npl_clk;
+@@ -600,13 +599,10 @@ static int va_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
+ 	u32 enable = ucontrol->value.integer.value[0];
+ 	struct va_macro *va = snd_soc_component_get_drvdata(component);
+ 
+-	if (enable) {
++	if (enable)
+ 		set_bit(dec_id, &va->active_ch_mask[dai_id]);
+-		va->active_ch_cnt[dai_id]++;
+-	} else {
++	else
+ 		clear_bit(dec_id, &va->active_ch_mask[dai_id]);
+-		va->active_ch_cnt[dai_id]--;
+-	}
+ 
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
+ 
+@@ -917,7 +913,7 @@ static int va_macro_get_channel_map(const struct snd_soc_dai *dai,
+ 	case VA_MACRO_AIF2_CAP:
+ 	case VA_MACRO_AIF3_CAP:
+ 		*tx_slot = va->active_ch_mask[dai->id];
+-		*tx_num = va->active_ch_cnt[dai->id];
++		*tx_num = hweight_long(*tx_slot);
+ 		break;
+ 	default:
+ 		dev_err(va_dev, "%s: Invalid AIF\n", __func__);
+@@ -946,6 +942,11 @@ static int va_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ 					CDC_VA_TX_PATH_PGA_MUTE_DISABLE);
+ 	}
+ 
++	/* PZ13: allow the VA decimators to settle before DMA captures the startup pulse. */
++	if (!mute && va->active_ch_mask[dai->id] &&
++	    of_machine_is_compatible("asus,proart-pz13"))
++		usleep_range(40000, 41000);
++
+ 	return 0;
+ }
+ 
 diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
-index a367c94bf..e9a6ec4a4 100644
+index a367c94bf..fc446f0a5 100644
 --- a/sound/soc/codecs/wsa884x.c
 +++ b/sound/soc/codecs/wsa884x.c
-@@ -1543,6 +1543,8 @@ static int wsa884x_update_status(struct sdw_slave *slave,
+@@ -13,6 +13,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -1543,6 +1544,8 @@ static int wsa884x_update_status(struct sdw_slave *slave,
  	struct wsa884x_priv *wsa884x = dev_get_drvdata(&slave->dev);
  	int ret;
  
@@ -1666,7 +1487,7 @@ index a367c94bf..e9a6ec4a4 100644
  	if (status == SDW_SLAVE_UNATTACHED) {
  		wsa884x->hw_init = false;
  		regcache_cache_only(wsa884x->regmap, true);
-@@ -1555,6 +1557,7 @@ static int wsa884x_update_status(struct sdw_slave *slave,
+@@ -1555,6 +1558,7 @@ static int wsa884x_update_status(struct sdw_slave *slave,
  
  	regcache_cache_only(wsa884x->regmap, false);
  	ret = regcache_sync(wsa884x->regmap);
@@ -1674,30 +1495,71 @@ index a367c94bf..e9a6ec4a4 100644
  	if (ret < 0) {
  		dev_err(&slave->dev, "Cannot sync regmap cache\n");
  		return ret;
-@@ -2136,6 +2139,7 @@ static int wsa884x_runtime_suspend(struct device *dev)
+@@ -2041,6 +2045,7 @@ static int wsa884x_get_reset(struct device *dev, struct wsa884x_priv *wsa884x)
+ static int wsa884x_probe(struct sdw_slave *pdev,
+ 			 const struct sdw_device_id *id)
+ {
++	struct sdw_dpn_prop *sinks = wsa884x_sink_dpn_prop;
+ 	struct device *dev = &pdev->dev;
+ 	struct wsa884x_priv *wsa884x;
+ 	unsigned int i;
+@@ -2086,13 +2091,28 @@ static int wsa884x_probe(struct sdw_slave *pdev,
+ 	 * Port map index starts with 0, however the data port for this codec
+ 	 * are from index 1
+ 	 */
+-	if (of_property_read_u32_array(dev->of_node, "qcom,port-mapping", &pdev->m_port_map[1],
+-					WSA884X_MAX_SWR_PORTS))
++	ret = of_property_read_u32_array(dev->of_node, "qcom,port-mapping",
++					 &pdev->m_port_map[1], WSA884X_MAX_SWR_PORTS);
++	if (of_machine_is_compatible("asus,proart-pz13")) {
++		if (ret)
++			return dev_err_probe(dev, ret, "missing COMP port map\n");
++		if (pdev->id.unique_id > 1 ||
++		    pdev->m_port_map[WSA884X_PORT_COMP + 1] != 2 + 3 * pdev->id.unique_id)
++			return dev_err_probe(dev, -EINVAL, "unexpected COMP port map\n");
++
++		/* DP2 needs both OffsetCtrl2 and BlockCtrl3 in each bank. */
++		sinks = devm_kmemdup(dev, wsa884x_sink_dpn_prop,
++				     sizeof(wsa884x_sink_dpn_prop), GFP_KERNEL);
++		if (!sinks)
++			return -ENOMEM;
++		sinks[WSA884X_PORT_COMP].type = SDW_DPN_REDUCED;
++	} else if (ret) {
+ 		dev_dbg(dev, "Static Port mapping not specified\n");
++	}
+ 
+ 	pdev->prop.sink_ports = GENMASK(WSA884X_MAX_SWR_PORTS - 1, 0);
+ 	pdev->prop.simple_clk_stop_capable = true;
+-	pdev->prop.sink_dpn_prop = wsa884x_sink_dpn_prop;
++	pdev->prop.sink_dpn_prop = sinks;
+ 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY;
+ 
+ 	wsa884x_reset_deassert(wsa884x);
+@@ -2136,6 +2156,7 @@ static int wsa884x_runtime_suspend(struct device *dev)
  {
  	struct regmap *regmap = dev_get_regmap(dev, NULL);
  
-+	dev_info(dev, "audio-pm: cache-only suspend\n");
++	dev_dbg(dev, "audio-pm: cache-only suspend\n");
  	regcache_cache_only(regmap, true);
  	regcache_mark_dirty(regmap);
  
-@@ -2147,8 +2151,10 @@ static int wsa884x_runtime_resume(struct device *dev)
+@@ -2147,9 +2168,11 @@ static int wsa884x_runtime_resume(struct device *dev)
  	struct regmap *regmap = dev_get_regmap(dev, NULL);
  	int ret;
  
-+	dev_info(dev, "audio-pm: cache resume begin\n");
++	dev_dbg(dev, "audio-pm: cache resume begin\n");
  	regcache_cache_only(regmap, false);
  	ret = regcache_sync(regmap);
-+	dev_info(dev, "audio-pm: resume cache sync -> %d\n", ret);
  	if (ret) {
++		dev_err(dev, "audio-pm: resume cache sync failed: %d\n", ret);
  		regcache_cache_only(regmap, true);
  		regcache_mark_dirty(regmap);
+ 		return ret;
 diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
-index d2dc5d37b..10146bc0e 100644
+index d2dc5d37b..3ac74bc68 100644
 --- a/sound/soc/qcom/qdsp6/audioreach.c
 +++ b/sound/soc/qcom/qdsp6/audioreach.c
-@@ -308,6 +308,17 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_apm_cmd_pkt);
+@@ -308,11 +308,26 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_apm_cmd_pkt);
  
  void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels)
  {
@@ -1715,6 +1577,15 @@ index d2dc5d37b..10146bc0e 100644
  	if (num_channels == 1) {
  		ch_map[0] =  PCM_CHANNEL_FL;
  	} else if (num_channels == 2) {
+ 		ch_map[0] =  PCM_CHANNEL_FL;
+ 		ch_map[1] =  PCM_CHANNEL_FR;
++	} else if (num_channels == 3) {
++		ch_map[0] = PCM_CHANNEL_FL;
++		ch_map[1] = PCM_CHANNEL_FR;
++		ch_map[2] = PCM_CHANNEL_FC;
+ 	} else if (num_channels == 4) {
+ 		ch_map[0] =  PCM_CHANNEL_FL;
+ 		ch_map[1] =  PCM_CHANNEL_FR;
 diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
 index 83f2711bc..8e0e6e6f3 100644
 --- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
@@ -2229,3 +2100,785 @@ new file mode 100644
 +
 +MODULE_DESCRIPTION("Qualcomm SMP2P sleep-state notifier");
 +MODULE_LICENSE("GPL");
+diff --git a/drivers/base/dd.c b/drivers/base/dd.c
+index f6525a7..5fb83aa 100644
+--- a/drivers/base/dd.c
++++ b/drivers/base/dd.c
+@@ -155,6 +155,36 @@ void driver_deferred_probe_del(struct device *dev)
+ }
+ 
+ static bool driver_deferred_probe_enable;
++
++/**
++ * driver_deferred_probe_retry() - Retry one deferred device on the core worker
++ * @dev: registered device, with a reference held and its lock not held
++ *
++ * Wait for an in-flight probe to finish adding the device to the pending
++ * list. If the worker already picked it up, that probe owns the retry.
++ */
++void driver_deferred_probe_retry(struct device *dev)
++{
++	bool retry = false;
++
++	if (!driver_deferred_probe_enable)
++		return;
++
++	device_lock(dev);
++	mutex_lock(&deferred_probe_mutex);
++	if (!dev->driver && device_is_registered(dev) &&
++	    !list_empty(&dev->p->deferred_probe)) {
++		list_move_tail(&dev->p->deferred_probe, &deferred_probe_active_list);
++		retry = true;
++	}
++	mutex_unlock(&deferred_probe_mutex);
++	device_unlock(dev);
++
++	if (retry)
++		queue_work(system_dfl_wq, &deferred_probe_work);
++}
++EXPORT_SYMBOL_GPL(driver_deferred_probe_retry);
++
+ /**
+  * driver_deferred_probe_trigger() - Kick off re-probing deferred devices
+  *
+diff --git a/drivers/clk/qcom/clk-rpmh.c b/drivers/clk/qcom/clk-rpmh.c
+index 68640e5..fa4cfae 100644
+--- a/drivers/clk/qcom/clk-rpmh.c
++++ b/drivers/clk/qcom/clk-rpmh.c
+@@ -1114,6 +1114,19 @@ static int clk_rpmh_probe(struct platform_device *pdev)
+ 		rpmh_clk->res_addr += res_addr;
+ 		rpmh_clk->dev = &pdev->dev;
+ 
++		/* Active-only consumers never establish the initial sleep vote. */
++		if (desc == &clk_rpmh_x1e80100 &&
++		    (i == RPMH_RF_CLK3_A || i == RPMH_RF_CLK4_A ||
++		     i == RPMH_CXO_CLK_A) &&
++		    of_machine_is_compatible("asus,proart-pz13")) {
++			struct tcs_cmd off = { .addr = rpmh_clk->res_addr };
++
++			ret = clk_rpmh_send(rpmh_clk, RPMH_SLEEP_STATE, &off, false);
++			if (ret)
++				return dev_err_probe(&pdev->dev, ret,
++						     "Cannot cache %s sleep vote\n", name);
++		}
++
+ 		ret = devm_clk_hw_register(&pdev->dev, hw_clks[i]);
+ 		if (ret) {
+ 			dev_err(&pdev->dev, "failed to register %s\n", name);
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 0187d6a..e534a16 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -24,6 +24,10 @@
+ #include <linux/string.h>
+ #include <linux/syscore_ops.h>
+ 
++#ifdef CONFIG_ARM64
++#include <clocksource/arm_arch_timer.h>
++#include <asm/virt.h>
++#endif
+ #include <asm/cpuidle.h>
+ #include <trace/events/power.h>
+ 
+@@ -61,6 +65,38 @@ static inline void psci_clear_domain_state(void)
+ 	__this_cpu_write(psci_domain_state.state, 0);
+ }
+ 
++#ifdef CONFIG_ARM64
++static bool pz13_el1 __ro_after_init;
++#endif
++
++static __always_inline int psci_system_idle(u32 state, bool s2idle)
++{
++#ifdef CONFIG_ARM64
++	/*
++	 * PZ13 firmware needs an enabled, unmasked EL1 virtual timer to
++	 * reach system collapse. Only borrow a stopped timer. Keep its
++	 * compare far in the future and restore it even on PSCI failure.
++	 */
++	if (s2idle && pz13_el1 && !read_sysreg(cntv_ctl_el0)) {
++		u64 saved = read_sysreg(cntv_cval_el0);
++		u64 future = __arch_counter_get_cntvct() + BIT_ULL(44);
++		int ret;
++
++		write_sysreg(future, cntv_cval_el0);
++		isb();
++		write_sysreg(ARCH_TIMER_CTRL_ENABLE, cntv_ctl_el0);
++		isb();
++		ret = psci_cpu_suspend_enter(state);
++		write_sysreg(0, cntv_ctl_el0);
++		isb();
++		write_sysreg(saved, cntv_cval_el0);
++		isb();
++		return ret;
++	}
++#endif
++	return psci_cpu_suspend_enter(state);
++}
++
+ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 						    struct cpuidle_driver *drv, int idx,
+ 						    bool s2idle)
+@@ -87,7 +123,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 		state = ds->state;
+ 
+ 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
+-	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
++	ret = psci_system_idle(state, s2idle) ? -1 : idx;
+ 	trace_psci_domain_idle_exit(dev->cpu, state, s2idle);
+ 
+ 	if (s2idle)
+@@ -467,6 +503,10 @@ static int __init psci_idle_init(void)
+ 	struct platform_device *pdev;
+ 	int ret;
+ 
++#ifdef CONFIG_ARM64
++	pz13_el1 = of_machine_is_compatible("asus,proart-pz13") &&
++		   !is_hyp_mode_available() && !is_kernel_in_hyp_mode();
++#endif
+ 	ret = platform_driver_register(&psci_cpuidle_driver);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 25987bc..ea245ee 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -888,6 +888,13 @@ static void ath12k_core_soc_destroy(struct ath12k_base *ab)
+ 	ath12k_qmi_deinit_service(ab);
+ }
+ 
++/* A single-device suspend restart keeps the same wiphy and its children. */
++static bool ath12k_core_reuse_pdev_devices(struct ath12k_base *ab)
++{
++	return ab->hw_params->supports_suspend && ab->ag->num_devices == 1 &&
++	       !ab->is_reset && test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
++}
++
+ static int ath12k_core_pdev_create(struct ath12k_base *ab)
+ {
+ 	int ret;
+@@ -898,6 +905,9 @@ static int ath12k_core_pdev_create(struct ath12k_base *ab)
+ 		return ret;
+ 	}
+ 
++	if (ath12k_core_reuse_pdev_devices(ab))
++		return 0;
++
+ 	ret = ath12k_thermal_register(ab);
+ 	if (ret) {
+ 		ath12k_err(ab, "could not register thermal device: %d\n", ret);
+@@ -1199,6 +1209,9 @@ static int ath12k_core_hw_group_start(struct ath12k_hw_group *ag)
+ 	if (test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags)) {
+ 		ret = ath12k_core_mlo_setup(ag);
+ 		if (WARN_ON(ret)) {
++			ab = ag->ab[0];
++			if (ab && ath12k_core_reuse_pdev_devices(ab))
++				ath12k_thermal_unregister(ab);
+ 			ath12k_mac_unregister(ag);
+ 			goto err_mac_destroy;
+ 		}
+@@ -1426,7 +1439,8 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
+ 
+ 	mutex_lock(&ab->core_lock);
+ 	ath12k_link_sta_rhash_tbl_destroy(ab);
+-	ath12k_thermal_unregister(ab);
++	if (!ath12k_core_reuse_pdev_devices(ab))
++		ath12k_thermal_unregister(ab);
+ 	ath12k_dp_pdev_free(ab);
+ 	ath12k_ce_cleanup_pipes(ab);
+ 	ath12k_wmi_detach(ab);
+@@ -1501,7 +1515,7 @@ void ath12k_core_halt(struct ath12k *ar)
+ 
+ 	ath12k_mac_scan_finish(ar);
+ 	ath12k_mac_peer_cleanup_all(ar);
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
+ 	cancel_work_sync(&ar->regd_update_work);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ab->rfkill_work);
+@@ -2312,7 +2326,15 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
+ 	if (!ab->workqueue)
+ 		goto err_sc_free;
+ 
+-	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
++	/*
++	 * Only carries reset_work. Freezable so a firmware crash seen during
++	 * system suspend/resume (MHI IRQs are NO_SUSPEND) is recovered after
++	 * thaw, not by power-cycling the target mid-transition.
++	 * Reset is not a memory reclaim path and waits on MHI's non-reclaim
++	 * workqueue, so this queue must not advertise WQ_MEM_RECLAIM.
++	 */
++	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
++						    WQ_FREEZABLE);
+ 	if (!ab->workqueue_aux)
+ 		goto err_free_wq;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index 75b2599..67b14cc 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -2704,6 +2704,7 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
+ 	else
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
++	cmd->scan_priority = cpu_to_le32(arg->scan_priority);
+ 	cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);
+ 
+ 	ath12k_wmi_copy_scan_event_cntrl_flags(cmd, arg);
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 964e44c..be64811 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -3709,6 +3709,8 @@ static int genpd_parse_state(struct genpd_power_state *genpd_state,
+ 	genpd_state->power_on_latency_ns = 1000LL * exit_latency;
+ 	genpd_state->power_off_latency_ns = 1000LL * entry_latency;
+ 	genpd_state->fwnode = of_fwnode_handle(state_node);
++	genpd_state->system_sleep_only = of_property_read_bool(state_node,
++							      "system-sleep-only");
+ 
+ 	return 0;
+ }
+diff --git a/drivers/pmdomain/governor.c b/drivers/pmdomain/governor.c
+index 38bba24..df45d2e 100644
+--- a/drivers/pmdomain/governor.c
++++ b/drivers/pmdomain/governor.c
+@@ -407,6 +407,9 @@ static bool cpu_power_down_ok(struct dev_pm_domain *pd)
+ 	 */
+ 	i = genpd->state_idx;
+ 	do {
++		if (genpd->states[i].system_sleep_only)
++			continue;
++
+ 		if ((idle_duration_ns >= (genpd->states[i].residency_ns +
+ 		    genpd->states[i].power_off_latency_ns)) &&
+ 		    (global_constraint >= (genpd->states[i].power_on_latency_ns +
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index ac68b42..edc82b0 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -66,6 +66,8 @@ struct dwc3_qcom_port {
+ 	int			dm_hs_phy_irq;
+ 	int			ss_phy_irq;
+ 	enum usb_device_speed	usb2_speed;
++	bool			skip_dp_connect;
++	bool			eusb_remote;
+ };
+ 
+ struct dwc3_qcom {
+@@ -85,6 +87,9 @@ struct dwc3_qcom {
+ 	struct icc_path		*icc_path_apps;
+ 
+ 	enum usb_role		current_role;
++
++	struct phy		*usb3_phy;	/* set while USB3 waits for a DP-only switch */
++	struct delayed_work	mux_watch;
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -276,13 +281,14 @@ static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
+ {
+ 	dwc3_qcom_disable_wakeup_irq(port->qusb2_phy_irq);
+ 
+-	if (port->usb2_speed == USB_SPEED_LOW) {
++	if (port->eusb_remote || port->usb2_speed == USB_SPEED_LOW) {
+ 		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+ 	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+ 			(port->usb2_speed == USB_SPEED_FULL)) {
+ 		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
+ 	} else {
+-		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
++		if (!port->skip_dp_connect)
++			dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
+ 		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+ 	}
+ 
+@@ -302,7 +308,9 @@ static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
+ 	 * DP and DM lines as rising edge to detect HS/HS/LS device connect scenario.
+ 	 */
+ 
+-	if (port->usb2_speed == USB_SPEED_LOW) {
++	if (port->eusb_remote) {
++		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq, IRQ_TYPE_EDGE_RISING);
++	} else if (port->usb2_speed == USB_SPEED_LOW) {
+ 		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+ 					    IRQ_TYPE_EDGE_FALLING);
+ 	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+@@ -310,8 +318,9 @@ static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
+ 		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+ 					    IRQ_TYPE_EDGE_FALLING);
+ 	} else {
+-		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+-					    IRQ_TYPE_EDGE_RISING);
++		if (!port->skip_dp_connect)
++			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
++						    IRQ_TYPE_EDGE_RISING);
+ 		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+ 					    IRQ_TYPE_EDGE_RISING);
+ 	}
+@@ -335,7 +344,7 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+ }
+ 
+-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
++static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool system_sleep)
+ {
+ 	u32 val;
+ 	int i, ret;
+@@ -359,8 +368,25 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	 * freezable workqueue.
+ 	 */
+ 	if (dwc3_qcom_is_host(qcom) && wakeup) {
+-		for (i = 0; i < qcom->num_ports; i++)
+-			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
++		for (i = 0; i < qcom->num_ports; i++) {
++			struct dwc3_qcom_port *port = &qcom->ports[i];
++
++			port->usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
++			/* PZ13 eUSB2 repeaters signal FS/HS remote wake on rising eD-. */
++			port->eusb_remote = system_sleep &&
++				(port->usb2_speed == USB_SPEED_FULL ||
++				 port->usb2_speed == USB_SPEED_HIGH) &&
++				(!strcmp(dev_name(qcom->dev), "a400000.usb") ||
++				 !strcmp(dev_name(qcom->dev), "a600000.usb")) &&
++				of_machine_is_compatible("asus,proart-pz13");
++			/* Empty MP port 1 produces a false D+ wake on battery. */
++			port->skip_dp_connect = system_sleep && !i &&
++				port->usb2_speed == USB_SPEED_UNKNOWN &&
++				!strcmp(dev_name(qcom->dev), "a400000.usb") &&
++				of_machine_is_compatible("asus,proart-pz13");
++			if (port->skip_dp_connect)
++				dev_info(qcom->dev, "PZ13 empty port 1: omit D+ connect wake\n");
++		}
+ 		dwc3_qcom_enable_interrupts(qcom);
+ 	}
+ 
+@@ -419,6 +445,65 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int dwc3_qcom_retry_one(struct device *dev, void *unused)
++{
++	if (of_device_is_compatible(dev->of_node, "qcom,snps-dwc3"))
++		driver_deferred_probe_retry(dev);
++	return 0;
++}
++
++/*
++ * A mux change need not bind a driver. Let the deferred worker retry
++ * these controllers so it cannot reorder a parent during xHCI probe.
++ */
++static void dwc3_qcom_retry_probe(struct work_struct *work)
++{
++	WARN_ON_ONCE(bus_for_each_dev(&platform_bus_type, NULL, NULL,
++				      dwc3_qcom_retry_one));
++}
++static DECLARE_DELAYED_WORK(dwc3_qcom_retry_work, dwc3_qcom_retry_probe);
++
++struct dwc3_qcom_reprobe {
++	struct work_struct	work;
++	struct device		*dev;
++};
++
++static void dwc3_qcom_reprobe_work(struct work_struct *work)
++{
++	struct dwc3_qcom_reprobe *rp = container_of(work, struct dwc3_qcom_reprobe, work);
++
++	WARN_ON_ONCE(device_reprobe(rp->dev));
++	put_device(rp->dev);
++	kfree(rp);
++}
++
++/*
++ * The ADSP can report a DP sink as USB3 first and DP-only up to ~20 s later
++ * (PZ13 NanoKVM: USB3 chosen at ~23 s, DP pin C later). The PHY then powers
++ * the USB3 PCS and its pipe clock off under the running controller, and the
++ * port loses USB2 as well until the controller is re-probed with UTMI as pipe
++ * clock. Do that re-probe ourselves, from a work item outside our own remove().
++ */
++static void dwc3_qcom_mux_watch(struct work_struct *work)
++{
++	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, mux_watch.work);
++	struct dwc3_qcom_reprobe *rp;
++
++	/* ponytail: 1 s poll of the PHY's cached mode; a typec notifier if it ever matters */
++	if (phy_validate(qcom->usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) != -EBUSY) {
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++		return;
++	}
++
++	rp = kzalloc(sizeof(*rp), GFP_KERNEL);
++	if (!rp)
++		return;
++	dev_info(qcom->dev, "USB3 PHY taken by DP, re-probing with UTMI as pipe clock\n");
++	INIT_WORK(&rp->work, dwc3_qcom_reprobe_work);
++	rp->dev = get_device(qcom->dev);
++	queue_work(system_freezable_wq, &rp->work);
++}
++
+ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ {
+ 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+@@ -612,6 +697,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct dwc3_probe_data	probe_data = {};
+ 	struct device		*dev = &pdev->dev;
+ 	struct dwc3_qcom	*qcom;
++	struct phy		*usb3_phy = NULL;
+ 	struct resource		res;
+ 	struct resource		*r;
+ 	int			ret;
+@@ -624,6 +710,46 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 
+ 	qcom->dev = &pdev->dev;
+ 
++	/*
++	 * Disable pipe_clk requirement if specified. Used when dwc3
++	 * operates without SSPHY and only HS/FS/LS modes are supported.
++	 */
++	ignore_pipe_clk = device_property_read_bool(dev,
++				"qcom,select-utmi-as-pipe-clk");
++	if (!ignore_pipe_clk) {
++		/*
++		 * Same when the Type-C port's lanes are all owned by DP at probe
++		 * time: the combo PHY then has no USB3 PCS and no pipe clock, and
++		 * the core soft reset in dwc3_core_probe() (not re-entrant) would
++		 * time out. Errors are left to the core's own PHY lookup.
++		 *
++		 * Until the ADSP reports a definite mux state for the port, do not
++		 * guess (USB3 on a DP-only PHY loses the port, UTMI caps it at
++		 * high-speed for the session): stay unbound. An empty port is
++		 * never reported, so it probes when something is plugged in; an
++		 * occupied port is reported ~22-37 s after boot. Checked before
++		 * any reset or clock is touched, so the retries are cheap: every
++		 * 100 ms during boot, then every second.
++		 */
++		usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
++
++		ret = IS_ERR_OR_NULL(usb3_phy) ? 0 :
++		      phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL);
++		if (ret == -EPROBE_DEFER) {
++			bool booting = ktime_get_boottime_seconds() < 45;
++
++			queue_delayed_work(system_freezable_wq, &dwc3_qcom_retry_work,
++					   msecs_to_jiffies(booting ? 100 : 1000));
++			return dev_err_probe(dev, ret, booting ?
++					     "Type-C mux state of usb3-phy not yet known\n" :
++					     "no Type-C partner reported, waiting for a plug\n");
++		}
++		if (ret == -EBUSY) {
++			dev_info(dev, "USB3 PHY owned by DP, using UTMI as pipe clock, high-speed only\n");
++			ignore_pipe_clk = true;
++		}
++	}
++
+ 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
+ 	if (IS_ERR(qcom->resets)) {
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
+@@ -674,12 +800,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		goto clk_disable;
+ 	}
+ 
+-	/*
+-	 * Disable pipe_clk requirement if specified. Used when dwc3
+-	 * operates without SSPHY and only HS/FS/LS modes are supported.
+-	 */
+-	ignore_pipe_clk = device_property_read_bool(dev,
+-				"qcom,select-utmi-as-pipe-clk");
+ 	if (ignore_pipe_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+@@ -705,8 +825,38 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	probe_data.res = &res;
+ 	probe_data.ignore_clocks_and_resets = true;
+ 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
++	/*
++	 * Must precede dwc3_core_probe(): the core samples
++	 * device_may_wakeup(dwc->sysdev) into dwc->sys_wakeup (core.c) and
++	 * dwc3_host_init() only propagates wakeup to the xHCI platform device
++	 * when that flag is set. Enabling wakeup afterwards left
++	 * xhci-hcd.N.auto with wakeup=disabled on the ASUS ProArt PZ13, so
++	 * xhci_suspend() cleared every port wake bit and the pogo keyboard
++	 * (0b05:1b6e on usb_mp) could never wake the host from s2idle.
++	 */
++	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
++	device_init_wakeup(&pdev->dev, wakeup_source);
++
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
++		/*
++		 * phy_validate() said USB3 above, but the ADSP's first definite
++		 * report for a DP sink can be USB3_ONLY, with DP-only following
++		 * a few ms later: when that switch lands inside
++		 * dwc3_core_probe(), the PHY stops the pipe clock and the core
++		 * soft reset times out ("DWC3 controller soft reset failed",
++		 * PZ13 boot d1e9ad08 at 38.58 s). The PHY has latched DP-only
++		 * by now, so defer and retry: the next probe picks UTMI. Not
++		 * left to the deferred-probe machinery, which only retries on
++		 * an unrelated bind.
++		 */
++		if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++		    phy_validate(usb3_phy, PHY_MODE_USB_HOST_SS, 0, NULL) == -EBUSY) {
++			dev_warn(dev, "USB3 PHY taken by DP during core init, retrying with UTMI\n");
++			queue_delayed_work(system_freezable_wq, &dwc3_qcom_retry_work,
++					   msecs_to_jiffies(100));
++			ret = -EPROBE_DEFER;
++		}
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+ 		goto clk_disable;
+ 	}
+@@ -715,8 +865,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto remove_core;
+ 
+-	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+-	device_init_wakeup(&pdev->dev, wakeup_source);
++	INIT_DELAYED_WORK(&qcom->mux_watch, dwc3_qcom_mux_watch);
++	if (!ignore_pipe_clk && !IS_ERR_OR_NULL(usb3_phy) &&
++	    of_property_present(usb3_phy->dev.parent->of_node, "mode-switch")) {
++		qcom->usb3_phy = usb3_phy;
++		queue_delayed_work(system_freezable_wq, &qcom->mux_watch, HZ);
++	}
+ 
+ 	qcom->is_suspended = false;
+ 
+@@ -735,6 +889,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct dwc3 *dwc = platform_get_drvdata(pdev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 
++	cancel_delayed_work_sync(&qcom->mux_watch);
+ 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 
+@@ -756,7 +911,7 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = dwc3_qcom_suspend(qcom, wakeup);
++	ret = dwc3_qcom_suspend(qcom, wakeup, true);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -809,7 +964,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return dwc3_qcom_suspend(qcom, true);
++	return dwc3_qcom_suspend(qcom, true, false);
+ }
+ 
+ static int dwc3_qcom_runtime_resume(struct device *dev)
+@@ -855,7 +1010,18 @@ static struct platform_driver dwc3_qcom_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(dwc3_qcom_driver);
++static int __init dwc3_qcom_init(void)
++{
++	return platform_driver_register(&dwc3_qcom_driver);
++}
++module_init(dwc3_qcom_init);
++
++static void __exit dwc3_qcom_exit(void)
++{
++	platform_driver_unregister(&dwc3_qcom_driver);
++	cancel_delayed_work_sync(&dwc3_qcom_retry_work);
++}
++module_exit(dwc3_qcom_exit);
+ 
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("DesignWare DWC3 QCOM Glue Driver");
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+index 6fd595f..5f21a77 100644
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -513,8 +513,9 @@ static int xhci_plat_freeze(struct device *dev)
+ 	return xhci_plat_suspend_common(dev);
+ }
+ 
+-static int xhci_plat_resume_common(struct device *dev, bool power_lost)
++static int xhci_plat_resume_common(struct device *dev, pm_message_t msg)
+ {
++	bool power_lost = msg.event == PM_EVENT_RESTORE;
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+@@ -536,6 +537,29 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
+ 	if (ret)
+ 		goto disable_clks;
+ 
++	/*
++	 * After PZ13 system collapse both hosts can lose the DMA
++	 * tables without reporting a restore error. Check before writing
++	 * the saved registers back, once the parent and clocks are up.
++	 */
++	if (msg.event == PM_EVENT_RESUME && dev->parent &&
++	    of_machine_is_compatible("asus,proart-pz13") &&
++	    (!strcmp(dev_name(dev->parent), "a600000.usb") ||
++	     !strcmp(dev_name(dev->parent), "a400000.usb"))) {
++		struct xhci_op_regs __iomem *regs = xhci->op_regs;
++		struct xhci_interrupter *ir = xhci->interrupters[0];
++		u32 status = readl(&regs->status);
++
++		power_lost = !(status & STS_HALT) ||
++			(status & (STS_CNR | STS_SRE | STS_HCE | STS_FATAL)) ||
++			!ir || !ir->s3_erst_base || !xhci->s3.dcbaa_ptr ||
++			readl(&regs->config_reg) != xhci->s3.config_reg ||
++			readl(&regs->command) != xhci->s3.command ||
++			xhci_read_64(xhci, &regs->dcbaa_ptr) != xhci->s3.dcbaa_ptr ||
++			xhci_read_64(xhci, &ir->ir_set->erst_base) != ir->s3_erst_base;
++		dev_info(dev, "PZ13 host retention lost=%d\n", power_lost);
++	}
++
+ 	ret = xhci_resume(xhci, power_lost || priv->power_lost, false);
+ 	if (ret)
+ 		goto disable_clks;
+@@ -570,17 +594,17 @@ static int xhci_plat_resume(struct device *dev)
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, PMSG_RESUME);
+ }
+ 
+ static int xhci_plat_thaw(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, PMSG_THAW);
+ }
+ 
+ static int xhci_plat_restore(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, true);
++	return xhci_plat_resume_common(dev, PMSG_RESTORE);
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+diff --git a/include/linux/device/driver.h b/include/linux/device/driver.h
+index 29fbc01..ca04fde 100644
+--- a/include/linux/device/driver.h
++++ b/include/linux/device/driver.h
+@@ -246,6 +246,7 @@ driver_find_device_by_acpi_dev(const struct device_driver *drv, const void *adev
+ #endif
+ 
+ void driver_deferred_probe_add(struct device *dev);
++void driver_deferred_probe_retry(struct device *dev);
+ int driver_deferred_probe_check_state(struct device *dev);
+ void driver_init(void);
+ 
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index 14e0e34..fa26214 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -193,6 +193,7 @@ struct genpd_power_state {
+ 	u64 above;
+ 	u64 below;
+ 	u64 usage_s2idle;
++	bool system_sleep_only;
+ 	struct fwnode_handle *fwnode;
+ 	u64 idle_time;
+ 	void *data;
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -3,8 +3,11 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/soundwire/sdw.h>
++#include <linux/suspend.h>
+ #include <sound/pcm.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+@@ -18,11 +21,60 @@
+ struct x1e80100_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+ 	struct snd_soc_card *card;
++	struct notifier_block speaker_pm;
++	struct snd_soc_pcm_runtime *speaker;
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	bool jack_setup;
+ };
+ 
++/*
++ * The PZ13 speaker ports stay powered for 3 s after close. Drain only
++ * idle devices before dpm_prepare() pins them, children before parents.
++ * Keep the normal autosuspend policy and let the next open resume them.
++ */
++static int pz13_speaker_sleep(struct notifier_block *nb, unsigned long event,
++			     void *unused)
++{
++	struct x1e80100_snd_data *data = container_of(nb, struct x1e80100_snd_data,
++						     speaker_pm);
++	struct snd_soc_pcm_runtime *rtd = data->speaker;
++	struct device *path[5];
++	int i, ret;
++
++	if (event != PM_SUSPEND_PREPARE)
++		return NOTIFY_DONE;
++
++	/* WSA playback lists the two amps, SoundWire controller and macro. */
++	path[0] = snd_soc_rtd_to_codec(rtd, 0)->dev;
++	path[1] = snd_soc_rtd_to_codec(rtd, 1)->dev;
++	path[2] = path[0]->parent;
++	path[3] = snd_soc_rtd_to_codec(rtd, 2)->dev;
++	path[4] = snd_soc_rtd_to_codec(rtd, 3)->dev;
++	if (!path[2] || path[0] == path[1] || path[1]->parent != path[2] ||
++	    path[2]->parent != path[3] ||
++	    !of_device_is_compatible(path[4]->of_node, "qcom,x1e80100-lpass-wsa-macro"))
++		return NOTIFY_DONE;
++
++	for (i = 0; i < ARRAY_SIZE(path); i++) {
++		ret = pm_runtime_suspend(path[i]);
++		if (ret < 0) {
++			dev_dbg(path[i], "speaker suspend deferred: %d\n", ret);
++			return NOTIFY_DONE;
++		}
++	}
++	dev_dbg(rtd->card->dev, "speaker path idle before suspend\n");
++	return NOTIFY_OK;
++}
++
++static void pz13_speaker_exit(struct snd_soc_pcm_runtime *rtd)
++{
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	unregister_pm_notifier(&data->speaker_pm);
++	data->speaker = NULL;
++}
++
+ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+@@ -30,6 +82,7 @@
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct snd_soc_jack *dp_jack = NULL;
+ 	int dp_pcm_id = 0;
++	int ret;
+ 
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+@@ -65,7 +118,20 @@
+ 	if (dp_jack)
+ 		return qcom_snd_dp_jack_setup(rtd, dp_jack, dp_pcm_id);
+ 
+-	return qcom_snd_wcd_jack_setup(rtd, &data->jack, &data->jack_setup);
++	ret = qcom_snd_wcd_jack_setup(rtd, &data->jack, &data->jack_setup);
++	if (ret || cpu_dai->id != WSA_CODEC_DMA_RX_0 ||
++	    !of_machine_is_compatible("asus,proart-pz13") ||
++	    rtd->dai_link->num_codecs != 4 || data->speaker)
++		return ret;
++
++	data->speaker = rtd;
++	data->speaker_pm.notifier_call = pz13_speaker_sleep;
++	ret = register_pm_notifier(&data->speaker_pm);
++	if (ret)
++		data->speaker = NULL;
++	else
++		rtd->dai_link->exit = pz13_speaker_exit;
++	return ret;
+ }
+ 
+ static int x1e80100_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,

@@ -1,0 +1,598 @@
+Subject: [RFC PATCH] soundwire: reserve both PZ13 voltage and current ports
+
+After reviews 53-55 and 57. Register two WSA return ports with four
+PDM channels on one master runtime. Restore Offset2 on disable. Unwind
+partial port allocations even when a peripheral created the runtime.
+
+Diagnostic only. Requires the VI machine link and WSA macro support.
+Excluded from the kernel series. No amplifier or gain changes.
+SPDX-License-Identifier: GPL-2.0
+SoundWire core SPDX-License-Identifier: (GPL-2.0 OR BSD-3-Clause)
+Copyright(c) 2015-18 Intel Corporation.
+Controller Copyright (c) 2019, Linaro Limited
+Machine helper Copyright (c) 2018-2023, Linaro Limited
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+---
+diff --git a/drivers/soundwire/stream.c b/drivers/soundwire/stream.c
+--- a/drivers/soundwire/stream.c
++++ b/drivers/soundwire/stream.c
+@@ -1124,16 +1124,19 @@
+ {
+ 	struct sdw_port_runtime *p_rt;
+ 	int i;
+ 
+ 	/* Iterate for number of ports to perform initialization */
+ 	for (i = 0; i < num_ports; i++) {
+ 		p_rt = sdw_port_alloc(&m_rt->port_list);
+-		if (!p_rt)
++		if (!p_rt) {
++			/* The peripheral may already own the master runtime. */
++			sdw_master_port_free(m_rt);
+ 			return -ENOMEM;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ static int sdw_master_port_config(struct sdw_master_runtime *m_rt,
+ 				  const struct sdw_port_config *port_config)
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -183,14 +183,17 @@
+ 	SWRM_OFFSET_DP_BLOCK_CTRL_1,
+ 	SWRM_OFFSET_DP_BLOCK_CTRL2_BANK,
+ 	SWRM_OFFSET_DP_PORT_HCTRL_BANK,
+ 	SWRM_OFFSET_DP_BLOCK_CTRL3_BANK,
+ 	SWRM_OFFSET_DP_SAMPLECTRL2_BANK,
+ };
+ 
++#define PZ13_VI_LEFT		10
++#define PZ13_VI_RIGHT		11
++#define PZ13_VI_MASK		(BIT(PZ13_VI_LEFT) | BIT(PZ13_VI_RIGHT))
+ #define PZ13_CPS_PORT		13
+ #define PZ13_CPS_PCM_CTRL	0x1d54
+ 
+ struct qcom_swrm_ctrl {
+ 	bool pz13_cps;
+ 	bool cps_active;
+ 	bool cps_fault;
+@@ -1115,22 +1118,22 @@
+ 			return -EINVAL;
+ 	}
+ 
+ 	return ctrl->reg_write(ctrl, SWRM_DPn_BLOCK_CTRL_1(offset, p_params->num),
+ 				p_params->bps - 1);
+ }
+ 
+-static int pz13_cps_idle(struct qcom_swrm_ctrl *ctrl)
++static int pz13_port_idle(struct qcom_swrm_ctrl *ctrl, unsigned int port)
+ {
+ 	u32 offset = ctrl->reg_layout[SWRM_OFFSET_DP_PORT_CTRL_BANK];
+ 	int bank;
+ 	u32 val;
+ 
+ 	for (bank = 0; bank < 2; bank++) {
+-		u32 reg = SWRM_DPn_PORT_CTRL_BANK(offset, PZ13_CPS_PORT, bank);
++		u32 reg = SWRM_DPn_PORT_CTRL_BANK(offset, port, bank);
+ 
+ 		if (ctrl->reg_read(ctrl, reg, &val))
+ 			return -EIO;
+ 		if (val >> SWRM_DP_PORT_CTRL_EN_CHAN_SHFT)
+ 			return -EBUSY;
+ 	}
+ 
+@@ -1157,15 +1160,15 @@
+ 	if (ctrl->reg_read(ctrl, PZ13_CPS_PCM_CTRL, &val))
+ 		return -EIO;
+ 	if (ctrl->cps_active)
+ 		return val == 3 ? 0 : -EIO;
+ 	if (val)
+ 		return -EBUSY;
+ 
+-	ret = pz13_cps_idle(ctrl);
++	ret = pz13_port_idle(ctrl, PZ13_CPS_PORT);
+ 	if (ret)
+ 		return ret;
+ 
+ 	/* A failed write or readback can still leave the register set. */
+ 	ctrl->cps_active = true;
+ 	return pz13_cps_mode(ctrl, 3);
+ }
+@@ -1250,27 +1253,52 @@
+ 		ret = ctrl->reg_write(ctrl, reg, pcfg->bp_mode);
+ 	}
+ 
+ err:
+ 	return ret;
+ }
+ 
++/* Offset2 is unused on the two simple WSA sources. Restore the DT value at idle. */
++static int pz13_vi_enable(struct qcom_swrm_ctrl *ctrl, struct sdw_enable_ch *ch, u32 reg, u32 val)
++{
++	u32 offset = ch->port_num == PZ13_VI_LEFT ? 6 : 13;
++	u32 expected = (offset << SWRM_DP_PORT_CTRL_OFFSET1_SHFT) | 15;
++	u32 readback;
++
++	if (ch->ch_mask != 3 || (val & 0xffff) != expected)
++		return -EINVAL;
++	if (ch->enable)
++		expected |= 3U << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT;
++	else
++		expected |= 0xffU << SWRM_DP_PORT_CTRL_OFFSET2_SHFT;
++
++	if (ctrl->reg_write(ctrl, reg, expected) ||
++	    ctrl->reg_read(ctrl, reg, &readback) || readback != expected)
++		return -EIO;
++
++	return 0;
++}
++
+ static int qcom_swrm_port_enable(struct sdw_bus *bus,
+ 				 struct sdw_enable_ch *enable_ch,
+ 				 unsigned int bank)
+ {
+ 	u32 reg;
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	u32 val;
+ 	u32 offset = ctrl->reg_layout[SWRM_OFFSET_DP_PORT_CTRL_BANK];
+ 
+ 	reg = SWRM_DPn_PORT_CTRL_BANK(offset, enable_ch->port_num, bank);
+ 
+ 	if (ctrl->reg_read(ctrl, reg, &val))
+ 		return -EIO;
++
++	if (ctrl->pz13_cps && (enable_ch->port_num == PZ13_VI_LEFT ||
++			       enable_ch->port_num == PZ13_VI_RIGHT))
++		return pz13_vi_enable(ctrl, enable_ch, reg, val);
+ 
+ 	if (enable_ch->enable)
+ 		val |= (enable_ch->ch_mask << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
+ 	else
+ 		val &= ~(0xffU << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
+ 
+ 	return ctrl->reg_write(ctrl, reg, val);
+@@ -1284,75 +1312,106 @@
+ 
+ static const struct sdw_master_ops qcom_swrm_ops = {
+ 	.read_prop = qcom_swrm_read_prop,
+ 	.xfer_msg = qcom_swrm_xfer_msg,
+ 	.pre_bank_switch = qcom_swrm_pre_bank_switch,
+ };
+ 
+-/* Each WSA supplies one 25-bit word. Both devices request channel mask 3. */
+-static int pz13_cps_pair(struct qcom_swrm_ctrl *ctrl, struct sdw_master_runtime *m_rt)
++/* VI uses two PDM lanes per speaker. CPS shares a single PCM port. */
++static int pz13_feedback_pair(struct qcom_swrm_ctrl *ctrl, struct sdw_master_runtime *m_rt,
++			      bool vi)
+ {
+ 	struct sdw_stream_runtime *stream = m_rt->stream;
+ 	const struct qcom_swrm_port_config *cfg;
+ 	struct sdw_slave_runtime *s_rt;
+ 	unsigned long ids = 0, addresses = 0;
+ 
+ 	if (!ctrl->pz13_cps || ctrl->version != SWRM_VERSION_2_0_0 ||
+ 	    ctrl->nports != PZ13_CPS_PORT || ctrl->num_dout_ports != 9 ||
+ 	    m_rt->bus != &ctrl->bus || m_rt->direction != SDW_DATA_DIR_TX ||
+-	    stream->type != SDW_STREAM_PCM || stream->params.rate != 24000 ||
+-	    stream->params.bps != 25 || stream->params.ch_count != 2)
+-		return -EINVAL;
+-
+-	cfg = &ctrl->pconfig[PZ13_CPS_PORT];
+-	if (cfg->si != 799 || cfg->word_length != 24 || cfg->off1 ||
+-	    cfg->off2 != SWR_INVALID_PARAM || cfg->bp_mode ||
+-	    cfg->hstart != 15 || cfg->hstop != 15 ||
+-	    cfg->lane_control != SWR_INVALID_PARAM ||
+-	    cfg->blk_group_count != SWR_INVALID_PARAM)
++	    stream->type != (vi ? SDW_STREAM_PDM : SDW_STREAM_PCM) ||
++	    stream->params.rate != (vi ? 8000 : 24000) ||
++	    stream->params.bps != (vi ? 1 : 25) || stream->params.ch_count != (vi ? 4 : 2))
+ 		return -EINVAL;
+ 
+ 	list_for_each_entry(s_rt, &m_rt->slave_rt_list, m_rt_node) {
+ 		struct sdw_slave *slave = s_rt->slave;
+ 		unsigned int id = slave->id.unique_id;
+ 		unsigned int addr = slave->dev_num;
+ 		struct sdw_port_runtime *p;
+ 
+ 		if (!list_is_singular(&s_rt->port_list))
+ 			return -EINVAL;
+ 		p = list_first_entry(&s_rt->port_list, struct sdw_port_runtime, port_node);
+-		if (s_rt->direction != SDW_DATA_DIR_TX || s_rt->ch_count != 1 ||
+-		    p->num != 6 || p->ch_mask != 3 || slave->m_port_map[6] != PZ13_CPS_PORT ||
++		if (s_rt->direction != SDW_DATA_DIR_TX || s_rt->ch_count != (vi ? 2 : 1) ||
++		    p->num != (vi ? 5 : 6) || p->ch_mask != 3 ||
++		    slave->m_port_map[p->num] != (vi ? PZ13_VI_LEFT + id : PZ13_CPS_PORT) ||
+ 		    slave->id.mfg_id != 0x0217 || slave->id.part_id != 0x0204 ||
+ 		    id > 1 || !addr || addr > SDW_MAX_DEVICES ||
+ 		    (ids & BIT(id)) || (addresses & BIT(addr)))
+ 			return -EINVAL;
++		cfg = &ctrl->pconfig[slave->m_port_map[p->num]];
++		if (cfg->off2 != SWR_INVALID_PARAM || cfg->lane_control != SWR_INVALID_PARAM ||
++		    cfg->blk_group_count != SWR_INVALID_PARAM)
++			return -EINVAL;
++		if (vi) {
++			if (cfg->si != 15 || cfg->off1 != (id ? 13 : 6) || cfg->bp_mode != 1 ||
++			    cfg->word_length != SWR_INVALID_PARAM ||
++			    cfg->hstart != SWR_INVALID_PARAM || cfg->hstop != SWR_INVALID_PARAM)
++				return -EINVAL;
++		} else if (cfg->si != 799 || cfg->word_length != 24 || cfg->off1 ||
++			   cfg->bp_mode || cfg->hstart != 15 || cfg->hstop != 15) {
++			return -EINVAL;
++		}
++
+ 		ids |= BIT(id);
+ 		addresses |= BIT(addr);
+ 	}
+ 
+ 	return ids == 3 ? 0 : -EINVAL;
++}
++
++static int pz13_vi_master(struct qcom_swrm_ctrl *ctrl, struct sdw_master_runtime *m_rt)
++{
++	struct sdw_port_runtime *port;
++	unsigned long seen = 0;
++
++	if (m_rt->ch_count != 4 || pz13_feedback_pair(ctrl, m_rt, true))
++		return -EINVAL;
++
++	list_for_each_entry(port, &m_rt->port_list, port_node) {
++		if ((port->num != PZ13_VI_LEFT && port->num != PZ13_VI_RIGHT) ||
++		    port->ch_mask != 3 || (seen & BIT(port->num)))
++			return -EINVAL;
++		seen |= BIT(port->num);
++	}
++
++	return seen == PZ13_VI_MASK ? 0 : -EINVAL;
+ }
+ 
+ static int qcom_swrm_compute_params(struct sdw_bus *bus, struct sdw_stream_runtime *stream)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	struct sdw_master_runtime *m_rt;
+ 	struct sdw_slave_runtime *s_rt;
+ 	struct sdw_port_runtime *p_rt;
+ 	struct qcom_swrm_port_config *pcfg;
+ 	struct sdw_slave *slave;
+ 	unsigned int m_port;
+ 	int i = 1;
+ 
+ 	list_for_each_entry(m_rt, &bus->m_rt_list, bus_node) {
++		if (ctrl->pz13_cps && m_rt->stream == ctrl->sruntime[PZ13_VI_LEFT - 1] &&
++		    pz13_vi_master(ctrl, m_rt))
++			return -EINVAL;
++
+ 		list_for_each_entry(p_rt, &m_rt->port_list, port_node) {
+ 			if (ctrl->pz13_cps && p_rt->num == PZ13_CPS_PORT &&
+ 			    (!list_is_singular(&m_rt->port_list) || p_rt->ch_mask != 3 ||
+-			     m_rt->ch_count != 2 || pz13_cps_pair(ctrl, m_rt)))
++			     m_rt->ch_count != 2 || pz13_feedback_pair(ctrl, m_rt, false)))
+ 				return -EINVAL;
+ 			pcfg = &ctrl->pconfig[p_rt->num];
+ 			p_rt->transport_params.port_num = p_rt->num;
+ 			if (pcfg->word_length != SWR_INVALID_PARAM) {
+ 				sdw_fill_port_params(&p_rt->port_params,
+ 					     p_rt->num,  pcfg->word_length + 1,
+ 					     SDW_PORT_FLOW_MODE_ISOCH,
+@@ -1497,46 +1556,87 @@
+ 
+ 	sdw_stream_add_master(&ctrl->bus, &sconfig, pconfig,
+ 			      nports, stream);
+ 
+ 	return 0;
+ }
+ 
+-static int pz13_cps_alloc(struct qcom_swrm_ctrl *ctrl, struct sdw_stream_runtime *stream)
+-{
+-	struct sdw_port_config port = { .num = PZ13_CPS_PORT, .ch_mask = 3 };
++static int pz13_feedback_alloc(struct qcom_swrm_ctrl *ctrl, struct sdw_stream_runtime *stream,
++			       bool vi)
++{
++	const struct sdw_port_config ports[] = {
++		{ .num = vi ? PZ13_VI_LEFT : PZ13_CPS_PORT, .ch_mask = 3 },
++		{ .num = PZ13_VI_RIGHT, .ch_mask = 3 },
++	};
++	unsigned long mask = vi ? PZ13_VI_MASK : BIT(PZ13_CPS_PORT);
+ 	struct sdw_stream_config cfg = {
+ 		.direction = SDW_DATA_DIR_TX,
+-		.type = SDW_STREAM_PCM,
+-		.frame_rate = 24000,
+-		.bps = 25,
+-		.ch_count = 2,
++		.type = vi ? SDW_STREAM_PDM : SDW_STREAM_PCM,
++		.frame_rate = vi ? 8000 : 24000,
++		.bps = vi ? 1 : 25,
++		.ch_count = vi ? 4 : 2,
+ 	};
+ 	struct sdw_master_runtime *m_rt;
+ 	int ret;
+ 
+ 	if (IS_ERR_OR_NULL(stream) || !list_is_singular(&stream->master_list))
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&ctrl->port_lock);
+ 	if (ctrl->cps_fault)
+ 		return -EIO;
+ 	m_rt = list_first_entry(&stream->master_list, struct sdw_master_runtime, stream_node);
+-	if (m_rt->stream != stream || pz13_cps_pair(ctrl, m_rt))
++	if (m_rt->stream != stream || pz13_feedback_pair(ctrl, m_rt, vi))
+ 		return -EINVAL;
+-	if (!list_empty(&m_rt->port_list) || test_bit(PZ13_CPS_PORT, &ctrl->port_mask))
++	if (stream->m_rt_count || !list_empty(&m_rt->port_list) || (ctrl->port_mask & mask))
+ 		return -EBUSY;
+ 
+-	ret = sdw_stream_add_master(&ctrl->bus, &cfg, &port, 1, stream);
+-	if (!ret) {
++	{
+ 		guard(mutex)(&ctrl->bus.bus_lock);
+ 
++		if (ctrl->bus.bank_error)
++			return -EIO;
++		if (vi) {
++			ret = pz13_port_idle(ctrl, PZ13_VI_LEFT);
++			if (!ret)
++				ret = pz13_port_idle(ctrl, PZ13_VI_RIGHT);
++			if (ret)
++				return ret;
++		}
+ 		m_rt->clear_on_error = true;
+-		set_bit(PZ13_CPS_PORT, &ctrl->port_mask);
+-	}
++	}
++
++	ret = sdw_stream_add_master(&ctrl->bus, &cfg, ports, vi ? 2 : 1, stream);
++	if (ret) {
++		if (stream->m_rt_count)
++			sdw_stream_remove_master(&ctrl->bus, stream);
++		return ret;
++	}
++
++	ctrl->port_mask |= mask;
++	return 0;
++}
++
++static int pz13_vi_release(struct qcom_swrm_ctrl *ctrl, struct sdw_stream_runtime *stream)
++{
++	int ret;
++
++	guard(mutex)(&ctrl->port_lock);
++	if (IS_ERR_OR_NULL(stream) || !stream->m_rt_count)
++		return 0;
++
++	sdw_stream_remove_master(&ctrl->bus, stream);
++	guard(mutex)(&ctrl->bus.bus_lock);
++	ret = pz13_port_idle(ctrl, PZ13_VI_LEFT);
++	if (!ret)
++		ret = pz13_port_idle(ctrl, PZ13_VI_RIGHT);
++	if (ret)
++		ctrl->bus.bank_error = true;
++	else
++		ctrl->port_mask &= ~PZ13_VI_MASK;
+ 
+ 	return ret;
+ }
+ 
+ static int pz13_cps_release(struct qcom_swrm_ctrl *ctrl, struct sdw_stream_runtime *stream)
+ {
+ 	int ret = 0;
+@@ -1554,15 +1654,15 @@
+ 	/* If hw_free could not confirm zero, try once more at close. */
+ 	if (ctrl->cps_active) {
+ 		guard(mutex)(&ctrl->bus.bus_lock);
+ 
+ 		ret = pz13_cps_mode(ctrl, 0);
+ 		if (!ret) {
+ 			ctrl->cps_active = false;
+-			ret = pz13_cps_idle(ctrl);
++			ret = pz13_port_idle(ctrl, PZ13_CPS_PORT);
+ 		}
+ 		if (ret) {
+ 			ctrl->cps_fault = true;
+ 			dev_err(ctrl->dev, "CPS port stop unconfirmed: %d\n", ret);
+ 		}
+ 	}
+ 
+@@ -1573,20 +1673,23 @@
+ 			       struct snd_pcm_hw_params *params,
+ 			      struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 	int ret;
+ 
+-	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1) {
+-		if (substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+-		    params_rate(params) != 24000 || params_channels(params) != 2 ||
++	if (ctrl->pz13_cps && dai->id >= ctrl->num_dout_ports) {
++		bool vi = dai->id == PZ13_VI_LEFT - 1;
++
++		if ((!vi && dai->id != PZ13_CPS_PORT - 1) ||
++		    substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
++		    params_rate(params) != (vi ? 8000 : 24000) || params_channels(params) != 2 ||
+ 		    params_format(params) != SNDRV_PCM_FORMAT_S32_LE)
+ 			return -EINVAL;
+-		return pz13_cps_alloc(ctrl, sruntime);
++		return pz13_feedback_alloc(ctrl, sruntime, vi);
+ 	}
+ 
+ 	ret = qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
+ 					   substream->stream);
+ 	if (ret)
+ 		qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 
+@@ -1595,35 +1698,38 @@
+ 
+ static int qcom_swrm_hw_free(struct snd_pcm_substream *substream,
+ 			     struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 
++	if (ctrl->pz13_cps && dai->id == PZ13_VI_LEFT - 1)
++		return pz13_vi_release(ctrl, sruntime);
+ 	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
+ 		return pz13_cps_release(ctrl, sruntime);
+ 
+ 	qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 	sdw_stream_remove_master(&ctrl->bus, sruntime);
+ 
+ 	return 0;
+ }
+ 
+ static int qcom_swrm_set_sdw_stream(struct snd_soc_dai *dai,
+ 				    void *stream, int direction)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 
+-	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1) {
+-		struct sdw_stream_runtime *old = ctrl->sruntime[dai->id];
+-
+-		if (stream && old)
+-			return -EBUSY;
+-		if (stream && ctrl->cps_fault)
++	if (ctrl->pz13_cps && stream) {
++		int i;
++
++		if (dai->id >= ctrl->num_dout_ports && ctrl->cps_fault)
+ 			return -EIO;
++		for (i = 0; i < ctrl->nports; i++)
++			if (ctrl->sruntime[i] == stream || (i == dai->id && ctrl->sruntime[i]))
++				return -EBUSY;
+ 	}
+ 	ctrl->sruntime[dai->id] = stream;
+ 
+ 	return 0;
+ }
+ 
+ static void *qcom_swrm_get_sdw_stream(struct snd_soc_dai *dai, int direction)
+@@ -1652,14 +1758,16 @@
+ }
+ 
+ static void qcom_swrm_shutdown(struct snd_pcm_substream *substream,
+ 			       struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 
++	if (ctrl->pz13_cps && dai->id == PZ13_VI_LEFT - 1)
++		pz13_vi_release(ctrl, ctrl->sruntime[dai->id]);
+ 	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
+ 		pz13_cps_release(ctrl, ctrl->sruntime[dai->id]);
+ 
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+ 	pm_runtime_put_autosuspend(ctrl->dev);
+ 
+@@ -1709,18 +1817,18 @@
+ 			stream = &dais[i].capture;
+ 
+ 		stream->channels_min = 1;
+ 		stream->channels_max = 1;
+ 		stream->rates = SNDRV_PCM_RATE_48000;
+ 		stream->formats = SNDRV_PCM_FMTBIT_S16_LE;
+ 
+-		if (ctrl->pz13_cps && i == PZ13_CPS_PORT - 1) {
++		if (ctrl->pz13_cps && (i == PZ13_CPS_PORT - 1 || i == PZ13_VI_LEFT - 1)) {
+ 			stream->channels_min = 2;
+ 			stream->channels_max = 2;
+-			stream->rates = SNDRV_PCM_RATE_24000;
++			stream->rates = i == PZ13_CPS_PORT - 1 ? SNDRV_PCM_RATE_24000 : SNDRV_PCM_RATE_8000;
+ 			stream->formats = SNDRV_PCM_FMTBIT_S32_LE;
+ 		}
+ 
+ 		dais[i].ops = &qcom_swrm_pdm_dai_ops;
+ 		dais[i].id = i;
+ 	}
+ 
+diff --git a/sound/soc/qcom/sdw.c b/sound/soc/qcom/sdw.c
+--- a/sound/soc/qcom/sdw.c
++++ b/sound/soc/qcom/sdw.c
+@@ -46,23 +46,30 @@
+ 	default:
+ 		break;
+ 	}
+ 
+ 	return false;
+ }
+ 
+-static void qcom_snd_clear_cps(struct snd_pcm_substream *substream, int count)
++static bool qcom_pz13_feedback(int id)
++{
++	return (id == WSA_CODEC_DMA_TX_0 || id == WSA_CODEC_DMA_TX_2) &&
++	       of_machine_is_compatible("asus,proart-pz13");
++}
++
++static void qcom_snd_clear_wsa(struct snd_pcm_substream *substream, int count)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *codec_dai;
++	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+ 	int i;
+ 
+-	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+-	    snd_soc_rtd_to_cpu(rtd, 0)->id != WSA_CODEC_DMA_TX_2 ||
+-	    !of_machine_is_compatible("asus,proart-pz13"))
++	/* Playback stream pointers would otherwise outlive sdw_release_stream(). */
++	if (!qcom_pz13_feedback(id) &&
++	    !(id == WSA_CODEC_DMA_RX_0 && of_machine_is_compatible("asus,proart-pz13")))
+ 		return;
+ 
+ 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+ 		if (i >= count)
+ 			break;
+ 		snd_soc_dai_set_stream(codec_dai, NULL, substream->stream);
+ 	}
+@@ -133,15 +140,15 @@
+ 			}
+ 		}
+ 	}
+ 
+ 	return 0;
+ 
+ err_set_stream:
+-	qcom_snd_clear_cps(substream, bound);
++	qcom_snd_clear_wsa(substream, bound);
+ 	sdw_release_stream(sruntime);
+ 
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_startup);
+ 
+ int qcom_snd_sdw_prepare(struct snd_pcm_substream *substream,
+@@ -207,15 +214,15 @@
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_get_stream);
+ 
+ void qcom_snd_sdw_shutdown(struct snd_pcm_substream *substream)
+ {
+ 	struct sdw_stream_runtime *sruntime = qcom_snd_sdw_get_stream(substream);
+ 
+ 	if (sruntime)
+-		qcom_snd_clear_cps(substream, INT_MAX);
++		qcom_snd_clear_wsa(substream, INT_MAX);
+ 	sdw_release_stream(sruntime);
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_shutdown);
+ 
+ int qcom_snd_sdw_hw_free(struct snd_pcm_substream *substream, bool *stream_prepared)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -227,17 +234,16 @@
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
+ 	if (sruntime && *stream_prepared) {
+ 		int stop = sdw_disable_stream(sruntime);
+ 		int release = sdw_deprepare_stream(sruntime);
+ 
+ 		*stream_prepared = false;
+-		if ((stop || release) && cpu_dai->id == WSA_CODEC_DMA_TX_2 &&
+-		    of_machine_is_compatible("asus,proart-pz13")) {
+-			dev_err(cpu_dai->dev, "CPS disable %d, deprepare %d\n", stop, release);
++		if ((stop || release) && qcom_pz13_feedback(cpu_dai->id)) {
++			dev_err(cpu_dai->dev, "Feedback disable %d, deprepare %d\n", stop, release);
+ 			return stop ?: release;
+ 		}
+ 	}
+ 
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_hw_free);

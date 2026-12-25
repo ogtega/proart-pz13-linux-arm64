@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+%YAML 1.1
+---
+version: 1
+analogueGainCeiling: 15.5
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+      lowLightGamma: 3.1
+      lowLightContrast: 0.94
+  - Agc:
+...

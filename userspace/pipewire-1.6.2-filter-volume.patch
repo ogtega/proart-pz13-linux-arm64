@@ -1,0 +1,95 @@
+Subject: [PATCH] filter-graph: preserve input volume across setup and repeated requests
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: Copyright © 2021 Wim Taymans
+
+Review only against PipeWire 1.6.2. For a volume-managed graph, setting
+channelVolumes twice can leave both the graph and channel mixer scaling
+the samples. Also, setup resets controls written before activation.
+Reapply mapped volumes after setup and always forward the mixer override
+for a valid volume or mute request.
+
+A two-channel request may precede setup of a four-port graph. For this
+experiment, initialize missing volume controls to the quietest requested
+value. This provisional policy assumes increasing controls and may lose
+balance until all channels have values. Test in a private SPA tree only.
+
+--- a/spa/plugins/filter-graph/filter-graph.c
++++ b/spa/plugins/filter-graph/filter-graph.c
+@@ -720,12 +720,19 @@
+ 	uint32_t i;
+ 	int res = 0;
+ 
+-	if (vol->n_ports == 0)
++	float quiet;
++
++	if (vol->n_ports == 0 || vol->n_volumes == 0)
+ 		return 0;
+-	for (i = 0; i < vol->n_volumes; i++) {
++	/* A stereo setting may arrive before all device channels are known.
++	 * Keep unassigned controls at the quietest supplied level. */
++	quiet = vol->volumes[0];
++	for (i = 1; i < vol->n_volumes; i++)
++		quiet = SPA_MIN(quiet, vol->volumes[i]);
++	for (i = 0; i < SPA_MAX(vol->n_volumes, vol->n_ports); i++) {
+ 		uint32_t n_port = i % vol->n_ports, n_hndl;
+ 		struct port *p = vol->ports[n_port];
+-		float v = vol->mute ? 0.0f : vol->volumes[i];
++		float v = vol->mute ? 0.0f : (i < vol->n_volumes ? vol->volumes[i] : quiet);
+ 		switch (vol->scale[n_port]) {
+ 		case SCALE_CUBIC:
+ 			v = cbrtf(v);
+@@ -750,7 +757,7 @@
+ 	char buf[1024];
+ 	struct spa_pod_dynamic_builder b;
+ 	struct volume *vol = &graph->volume[direction];
+-	bool do_volume = false;
++	bool do_volume = false, have_volume = false;
+ 
+ 	spa_pod_dynamic_builder_init(&b, buf, sizeof(buf), 1024);
+ 	spa_pod_builder_push_object(&b.b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+@@ -765,6 +772,7 @@
+ 		{
+ 			bool mute;
+ 			if (spa_pod_get_bool(&prop->value, &mute) == 0) {
++				have_volume = true;
+ 				if (vol->mute != mute) {
+ 					vol->mute = mute;
+ 					do_volume = true;
+@@ -780,6 +788,7 @@
+ 
+ 			if ((n_vols = spa_pod_copy_array(&prop->value, SPA_TYPE_Float, vols,
+ 					SPA_N_ELEMENTS(vols))) > 0) {
++				have_volume = true;
+ 				if (vol->n_volumes != n_vols)
+ 					do_volume = true;
+ 				vol->n_volumes = n_vols;
+@@ -802,7 +811,8 @@
+ 			break;
+ 		}
+ 	}
+-	if (do_volume && vol->n_ports != 0) {
++	/* Repeated channel settings also replace the downstream soft volume. */
++	if (have_volume && vol->n_ports != 0) {
+ 		float soft_vols[MAX_CHANNELS];
+ 		uint32_t i;
+ 
+@@ -816,7 +826,8 @@
+ 				vol->n_volumes, soft_vols);
+ 		props = spa_pod_builder_pop(&b.b, &f[0]);
+ 
+-		sync_volume(graph, vol);
++		if (do_volume)
++			sync_volume(graph, vol);
+ 
+ 	} else {
+ 		props = spa_pod_builder_pop(&b.b, &f[0]);
+@@ -2035,6 +2046,9 @@
+ 				port->control_initialized ? &port->control_current : NULL);
+ 		}
+ 	}
++	/* Setup resets the per-instance controls, including any prior volume. */
++	sync_volume(graph, &graph->volume[SPA_DIRECTION_INPUT]);
++	sync_volume(graph, &graph->volume[SPA_DIRECTION_OUTPUT]);
+ 	res = 0;
+ error:
+ 	return res;

@@ -1,0 +1,192 @@
+Subject: [RFC PATCH] soundwire: qcom: reserve explicitly shared ports once
+
+The PZ13 maps both supply feedback ports to master 13. There are 13
+ports plus the reserved bit zero. The allocator rejects the last
+mapped port, leaves earlier bits set on failure and ignores errors
+from sdw_stream_add_master().
+
+Check the one-based fixed mapping against the DAI direction and
+combine fixed assignments within this request. Keep the automatic
+search range unchanged. Publish the reservation only after the core
+accepts it. Release ports only on their owning controller.
+
+PZ13 source experiment only. Fixed direction checks can reject legacy
+feedback carried in playback. Does not configure per-slave timing,
+enable sensing or handle partial allocations inside the SoundWire core.
+Excluded from the kernel series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1277,122 +1277,138 @@
+ static u32 qcom_swrm_freq_tbl[MAX_FREQ_NUM] = {
+ 	DEFAULT_CLK_FREQ,
+ };
+ 
+ static void qcom_swrm_stream_free_ports(struct qcom_swrm_ctrl *ctrl,
+ 					struct sdw_stream_runtime *stream)
+ {
+ 	struct sdw_master_runtime *m_rt;
+ 	struct sdw_port_runtime *p_rt;
+ 	unsigned long *port_mask;
+ 
+ 	mutex_lock(&ctrl->port_lock);
+ 
+ 	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
++		if (m_rt->bus != &ctrl->bus)
++			continue;
++
+ 		port_mask = &ctrl->port_mask;
+ 		list_for_each_entry(p_rt, &m_rt->port_list, port_node)
+-			clear_bit(p_rt->num, port_mask);
++			if (p_rt->num)
++				clear_bit(p_rt->num, port_mask);
+ 	}
+ 
+ 	mutex_unlock(&ctrl->port_lock);
+ }
+ 
+ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
+ 					struct sdw_stream_runtime *stream,
+ 				       struct snd_pcm_hw_params *params,
+ 				       int direction)
+ {
+ 	struct sdw_stream_config sconfig;
+ 	struct sdw_master_runtime *m_rt;
+ 	struct sdw_slave_runtime *s_rt;
+ 	struct sdw_port_runtime *p_rt;
+ 	struct sdw_slave *slave;
+-	unsigned long *port_mask;
+-	int maxport, pn, nports = 0;
+-	unsigned int m_port;
++	u8 slot[BITS_PER_LONG] = {};
++	unsigned long used;
++	int ret, nports = 0;
++	int pn;
+ 	struct sdw_port_config *pconfig __free(kfree) = kzalloc_objs(*pconfig,
+ 								     ctrl->nports);
+ 	if (!pconfig)
+ 		return -ENOMEM;
+ 
+ 	if (direction == SNDRV_PCM_STREAM_CAPTURE)
+ 		sconfig.direction = SDW_DATA_DIR_TX;
+ 	else
+ 		sconfig.direction = SDW_DATA_DIR_RX;
+ 
+ 	/* hw parameters will be ignored as we only support PDM */
+ 	sconfig.ch_count = 1;
+ 	sconfig.frame_rate = params_rate(params);
+ 	sconfig.type = stream->type;
+ 	sconfig.bps = 1;
+ 
++	if (ctrl->nports >= BITS_PER_LONG)
++		return -EINVAL;
++
+ 	guard(mutex)(&ctrl->port_lock);
++	used = ctrl->port_mask;
+ 
+ 	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
+ 		/*
+ 		 * For streams with multiple masters:
+ 		 * Allocate ports only for devices connected to this master.
+ 		 * Such devices will have ports allocated by their own master
+ 		 * and its qcom_swrm_stream_alloc_ports() call.
+ 		 */
+-		if (ctrl->bus.id != m_rt->bus->id)
++		if (m_rt->bus != &ctrl->bus)
+ 			continue;
+-
+-		port_mask = &ctrl->port_mask;
+-		maxport = ctrl->nports;
++		if (!list_empty(&m_rt->port_list))
++			return -EBUSY;
+ 
+ 		list_for_each_entry(s_rt, &m_rt->slave_rt_list, m_rt_node) {
+ 			slave = s_rt->slave;
+ 			list_for_each_entry(p_rt, &s_rt->port_list, port_node) {
+-				m_port = slave->m_port_map[p_rt->num];
+-				/* Port numbers start from 1 - 14*/
+-				if (m_port)
+-					pn = m_port;
+-				else
+-					pn = find_first_zero_bit(port_mask, maxport);
+-
+-				if (pn >= maxport) {
+-					dev_err(ctrl->dev, "All ports busy\n");
++				pn = slave->m_port_map[p_rt->num];
++				if (pn) {
++					/* Fixed port numbers are one-based. */
++					if (pn < 0 || pn > ctrl->nports ||
++					    (pn > ctrl->num_dout_ports) !=
++					    (direction == SNDRV_PCM_STREAM_CAPTURE))
++						return -EINVAL;
++
++					/* A shared master has one channel enable mask. */
++					if (slot[pn]) {
++						pconfig[slot[pn] - 1].ch_mask |= p_rt->ch_mask;
++						continue;
++					}
++					slot[pn] = nports + 1;
++				} else {
++					pn = find_first_zero_bit(&used, ctrl->nports);
++					if (pn >= ctrl->nports)
++						return -EBUSY;
++				}
++
++				if (test_bit(pn, &used))
+ 					return -EBUSY;
+-				}
+-				set_bit(pn, port_mask);
++				set_bit(pn, &used);
+ 				pconfig[nports].num = pn;
+ 				pconfig[nports].ch_mask = p_rt->ch_mask;
+ 				nports++;
+ 			}
+ 		}
+ 	}
+ 
+-	sdw_stream_add_master(&ctrl->bus, &sconfig, pconfig,
+-			      nports, stream);
+-
+-	return 0;
++	ret = sdw_stream_add_master(&ctrl->bus, &sconfig, pconfig,
++				    nports, stream);
++	if (!ret)
++		ctrl->port_mask = used;
++
++	return ret;
+ }
+ 
+ static int qcom_swrm_hw_params(struct snd_pcm_substream *substream,
+ 			       struct snd_pcm_hw_params *params,
+ 			      struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+-	int ret;
+-
+-	ret = qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
+-					   substream->stream);
+-	if (ret)
+-		qcom_swrm_stream_free_ports(ctrl, sruntime);
+-
+-	return ret;
++
++	return qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
++					    substream->stream);
+ }
+ 
+ static int qcom_swrm_hw_free(struct snd_pcm_substream *substream,
+ 			     struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 
+ 	qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 	sdw_stream_remove_master(&ctrl->bus, sruntime);
+ 
+ 	return 0;
+ }
+ 

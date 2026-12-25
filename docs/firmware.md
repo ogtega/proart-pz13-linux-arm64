@@ -8,6 +8,9 @@ Important groups include:
 
 - ADSP/CDSP images, DTB payloads, and service descriptions for this ASUS board.
 - WCN7850 WLAN and Bluetooth firmware and the board-specific wireless data.
+  The DTS requests the [PZ36 calibration variant](research.md#wi-fi-and-bluetooth).
+  Check that the early `board-2.bin` actually contains the matching record.
+  Association alone cannot distinguish fallback to generic data.
 - Audio topology for the PZ13's Qualcomm audio stack.
 - GPU/video firmware and any camera calibration/tuning required by your stack.
 

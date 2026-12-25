@@ -1,0 +1,63 @@
+Subject: [RFC PATCH] soundwire: qcom: reach the ignored-command handler on v2.0.0
+
+Bit 19 has a handler but neither the enabled mask nor the scan
+includes it. Use the same mask for dispatch and CPU enable, extend
+the scan and rate-limit the message. Restrict the extra interrupt to
+the documented v2.0.0 revision. Bits 17 and 18 stay masked.
+
+The existing handler waits 3.5 ms. Interrupt rate and latency need
+measurement before enabling this. The event cannot identify which
+transfer failed or confirm a successful mute.
+
+Review only. Outside the PZ13 kernel series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -66,9 +66,9 @@
+ #define SWRM_INTERRUPT_STATUS_BUS_RESET_FINISHED_V2		BIT(13)
+ #define SWRM_INTERRUPT_STATUS_CLK_STOP_FINISHED_V2		BIT(14)
+ #define SWRM_INTERRUPT_STATUS_EXT_CLK_STOP_WAKEUP		BIT(16)
+ #define SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED	BIT(19)
+-#define SWRM_INTERRUPT_MAX					17
++#define SWRM_INTERRUPT_MAX					20
+ #define SWRM_V1_3_INTERRUPT_MASK_ADDR				0x204
+ #define SWRM_V1_3_INTERRUPT_CLEAR				0x208
+ #define SWRM_V2_0_INTERRUPT_CLEAR				0x5008
+ #define SWRM_V1_3_INTERRUPT_CPU_EN				0x210
+@@ -888,9 +888,9 @@
+ 			case SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+-				dev_err(ctrl->dev,
++				dev_err_ratelimited(ctrl->dev,
+ 					"%s: SWR CMD ignored, fifo status %x\n",
+ 					__func__, value);
+ 
+ 				/* Wait 3.5ms to clear */
+@@ -950,8 +950,11 @@
+ 	/* Enable Auto enumeration */
+ 	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
+ 
+ 	ctrl->intr_mask = SWRM_INTERRUPT_STATUS_RMSK;
++	if (ctrl->version == SWRM_VERSION_2_0_0)
++		ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED;
++
+ 	/* Mask soundwire interrupts */
+ 	if (ctrl->version < SWRM_VERSION_2_0_0)
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+ 				SWRM_INTERRUPT_STATUS_RMSK);
+@@ -995,9 +998,9 @@
+ 			0xFFFFFFFF);
+ 
+ 	/* enable CPU IRQs for the selected EE window */
+ 	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+-			SWRM_INTERRUPT_STATUS_RMSK);
++			ctrl->intr_mask);
+ 
+ 	/* Set IRQ to PULSE */
+ 	ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR,
+ 			SWRM_COMP_CFG_IRQ_LEVEL_OR_PULSE_MSK |

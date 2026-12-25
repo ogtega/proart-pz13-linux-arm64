@@ -1,0 +1,191 @@
+Subject: [RFC PATCH] soundwire: qcom: wait for a response on each FIFO read attempt
+
+The initial read ignores a full command FIFO. After a mismatched reply,
+the retry path flushes and reissues the command but immediately consumes
+a data word without checking availability. If an empty FIFO returns zero
+when the command ID wraps to zero, this looks like a valid zero register.
+This is a simulated failure case on the PZ13. The observed hardware
+behavior on an empty read is unknown.
+
+Check both queues on every attempt. Propagate register access failures
+and only publish a byte after a matching response. Use a fresh ID from
+1..14 on each submission so neither an empty zero word nor a delayed
+reply from the previous attempt can match. The data path cannot tell
+whether a reply bearing the current ID predates wraparound. Keep write
+IDs, the retry limit and the mismatch flush operation unchanged.
+The shorter read ID cycle and controller compatibility need bench testing.
+
+Review only. Outside the PZ13 build series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -455,61 +455,55 @@
+ }
+ 
+ static int swrm_wait_for_rd_fifo_avail(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 fifo_outstanding_data, value;
+ 	int fifo_retry_count = SWR_OVERFLOW_RETRY_COUNT;
+ 
+ 	do {
+ 		/* Check for fifo underflow during read */
+-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+-			       &value);
++		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
++				   &value) != SDW_CMD_OK)
++			return -EIO;
+ 		fifo_outstanding_data = FIELD_GET(SWRM_RD_CMD_FIFO_CNT_MASK, value);
+ 
+ 		/* Check if read data is available in read fifo */
+ 		if (fifo_outstanding_data > 0)
+ 			return 0;
+ 
+ 		usleep_range(500, 510);
+ 	} while (fifo_retry_count--);
+ 
+-	if (fifo_outstanding_data == 0) {
+-		dev_err_ratelimited(ctrl->dev, "%s err read underflow\n", __func__);
+-		return -EIO;
+-	}
+-
+-	return 0;
++	dev_err_ratelimited(ctrl->dev, "%s err read underflow\n", __func__);
++	return -EIO;
+ }
+ 
+ static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 fifo_outstanding_cmds, value;
+ 	int fifo_retry_count = SWR_OVERFLOW_RETRY_COUNT;
+ 
+ 	do {
+ 		/* Check for fifo overflow during write */
+-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+-			       &value);
++		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
++				   &value) != SDW_CMD_OK)
++			return -EIO;
+ 		fifo_outstanding_cmds = FIELD_GET(SWRM_WR_CMD_FIFO_CNT_MASK, value);
+ 
+ 		/* Check for space in write fifo before writing */
+ 		if (fifo_outstanding_cmds < ctrl->wr_fifo_depth)
+ 			return 0;
+ 
+ 		usleep_range(500, 510);
+ 	} while (fifo_retry_count--);
+ 
+-	if (fifo_outstanding_cmds == ctrl->wr_fifo_depth) {
+-		dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
+-		return -EIO;
+-	}
+-
+-	return 0;
++	dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
++	return -EIO;
+ }
+ 
+ static bool swrm_wait_for_wr_fifo_done(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 fifo_outstanding_cmds, value;
+ 	int fifo_retry_count = SWR_OVERFLOW_RETRY_COUNT;
+ 
+ 	/* Check for fifo overflow during write */
+ 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS], &value);
+@@ -578,59 +572,55 @@
+ 		ret = SDW_CMD_OK;
+ 	}
+ 	return ret;
+ }
+ 
+ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
+ 				     u8 dev_addr, u16 reg_addr,
+ 				     u32 len, u8 *rval)
+ {
+-	u32 cmd_data, cmd_id, val, retry_attempt = 0;
+-
+-	val = swrm_get_packed_reg_val(&ctrl->rcmd_id, len, dev_addr, reg_addr);
+-
+-	/*
+-	 * Check for outstanding cmd wrt. write fifo depth to avoid
+-	 * overflow as read will also increase write fifo cnt.
+-	 */
+-	swrm_wait_for_wr_fifo_avail(ctrl);
+-
+-	/* wait for FIFO RD to complete to avoid overflow */
+-	usleep_range(100, 105);
+-	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD], val);
+-	/* wait for FIFO RD CMD complete to avoid overflow */
+-	usleep_range(250, 255);
+-
+-	if (swrm_wait_for_rd_fifo_avail(ctrl))
+-		return SDW_CMD_FAIL_OTHER;
+-
+-	do {
+-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_FIFO_ADDR],
+-			       &cmd_data);
+-		rval[0] = cmd_data & 0xFF;
+-		cmd_id = FIELD_GET(SWRM_RD_FIFO_CMD_ID_MASK, cmd_data);
+-
+-		if (cmd_id != ctrl->rcmd_id) {
+-			if (retry_attempt < (MAX_FIFO_RD_RETRY - 1)) {
+-				/* wait 500 us before retry on fifo read failure */
+-				usleep_range(500, 505);
+-				ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD,
+-						SWRM_CMD_FIFO_FLUSH);
+-				ctrl->reg_write(ctrl,
+-						ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD],
+-						val);
+-			}
+-			retry_attempt++;
+-		} else {
++	u32 cmd_data, val;
++	int attempt;
++
++	for (attempt = 0; attempt < MAX_FIFO_RD_RETRY; attempt++) {
++		if (attempt) {
++			usleep_range(500, 505);
++			if (ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD,
++					    SWRM_CMD_FIFO_FLUSH) != SDW_CMD_OK)
++				return SDW_CMD_FAIL_OTHER;
++		}
++
++		/* Every read command, including a retry, takes a write slot. */
++		if (swrm_wait_for_wr_fifo_avail(ctrl))
++			return SDW_CMD_FAIL_OTHER;
++
++		/* Reject empty words and late replies to earlier attempts. */
++		if (ctrl->rcmd_id == SWR_MAX_CMD_ID)
++			ctrl->rcmd_id = 0;
++		val = swrm_get_packed_reg_val(&ctrl->rcmd_id, len, dev_addr,
++					      reg_addr);
++		usleep_range(100, 105);
++		if (ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD],
++				    val) != SDW_CMD_OK)
++			return SDW_CMD_FAIL_OTHER;
++		usleep_range(250, 255);
++
++		if (swrm_wait_for_rd_fifo_avail(ctrl))
++			return SDW_CMD_FAIL_OTHER;
++		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_FIFO_ADDR],
++				   &cmd_data) != SDW_CMD_OK)
++			return SDW_CMD_FAIL_OTHER;
++
++		if (FIELD_GET(SWRM_RD_FIFO_CMD_ID_MASK, cmd_data) == ctrl->rcmd_id) {
++			rval[0] = cmd_data & 0xff;
+ 			return SDW_CMD_OK;
+ 		}
+-
+-	} while (retry_attempt < MAX_FIFO_RD_RETRY);
++	}
+ 
+ 	dev_err(ctrl->dev, "failed to read fifo: reg: 0x%x, rcmd_id: 0x%x,\
+ 		dev_num: 0x%x, cmd_data: 0x%x\n",
+ 		reg_addr, ctrl->rcmd_id, dev_addr, cmd_data);
+ 
+ 	return SDW_CMD_IGNORED;
+ }
+ 
+ static int qcom_swrm_get_alert_slave_dev_num(struct qcom_swrm_ctrl *ctrl)

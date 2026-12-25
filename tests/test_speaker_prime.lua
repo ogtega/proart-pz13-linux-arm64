@@ -99,8 +99,8 @@ for _, mode in ipairs ({ "missing", "stale", "late", "withdrawn", "expired", "co
   sink.state, sink.properties["pz13.fault"] = "suspended", nil
   tokens, errors, retry = {}, {}, nil
   hook ({ item = items[1], stop_processing = function () end })
-  assert (poll ())
   local request = assert (tokens["pz13.request"])
+  assert (poll () and tokens["pz13.request"] == request and not retry)
   if mode ~= "missing" then tokens["pz13.starting"] = mode == "stale" and "72:9" or request end
   if mode ~= "late" then assert (poll () and not retry) end
   if mode == "withdrawn" then

@@ -161,6 +161,21 @@ class ThermalTests(unittest.TestCase):
             self.assertEqual(requests[:2000], [0] * 2000)
             self.assertEqual(min(requests[2000:]), minimum)
 
+    def test_hot_restart_without_new_readings(self):
+        # Isolate the two histories with zero modeled power. Losing the
+        # readings alone and starting a fresh playback processor differ.
+        # The sensor can keep reporting the old value with validity clear.
+        gap = [(False, 100 << 22)] * 1800
+
+        def channel(prior):
+            inputs = [(True, prior << 22)] * 1800 if prior is not None else []
+            return list(gain_db_q23((0, t) for t in conditioned_q22(inputs + gap)))[-len(gap):]
+
+        cool, hot, fresh = map(channel, (25, 100, None))
+        self.assertEqual(cool, [0] * len(gap))
+        self.assertEqual(fresh, cool)
+        self.assertEqual(list(map(min, hot, cool)), [-(12 << 23)] * len(gap))
+
     def test_emulated_thermal_requests(self):
         # Zero-based DSP ticks. The seeded half-watt state decayed by one
         # detector update before each observed controller input.
@@ -182,6 +197,10 @@ class ThermalTests(unittest.TestCase):
                          [0, -100663296, -47971061, -49148145, -25057680, -897282, 0, 0])
         self.assertEqual(sample(right, b, derivative_q12=800),
                          [0, -36804741, -70044376, -70090862, -89416808, -40332165, 0])
+        # Clamping a signed detector word also changes the next request.
+        quiet = [(x, 91 << 22) for x in (0, -10, 0)]
+        self.assertEqual(list(gain_db_q23(quiet, detector_words=True)),
+                         [-2263977, -4504360, -4585633])
 
     def test_invalid_controller_input(self):
         for value in (-1, 32768, True, 700.0):
@@ -191,6 +210,9 @@ class ThermalTests(unittest.TestCase):
                      (0, 201 << 22)):
             with self.assertRaises(ValueError):
                 list(gain_db_q23([pair]))
+        for word, flag in ((-1, 1), (-(1 << 31) - 1, True), (1 << 31, True)):
+            with self.assertRaises(ValueError):
+                list(gain_db_q23([(word, 0)], detector_words=flag))
 
     def test_pcm_against_emulated_detector(self):
         # Q23 readings after 100, 500, 1000 ms of alternating +/-8192 in

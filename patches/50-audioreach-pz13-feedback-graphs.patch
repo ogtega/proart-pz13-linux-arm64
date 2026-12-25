@@ -1,0 +1,86 @@
+Subject: [RFC] audioreach: PZ13 offline speaker feedback graph fixtures
+
+Base: Srinivas-Kandagatla/audioreach-topology b94d118dff5f334b8633338268ccf148a482b1d2
+
+Provide two isolated read paths. The test starts with voltage/current
+and adds the CPS input when PZ13_TEST_CPS is defined. Use shared memory
+directly after the stream logger to preserve packed sensor words.
+Use only where MultiMedia7 and MultiMedia8 are free. The two
+includes can also be tested separately.
+No playback, microphones, calibration or protection modules. No build
+target. These partial graphs are for alsatplg checks only. Do not
+install them as a card topology or use them to enable speaker output.
+
+diff --git a/PZ13-feedback.m4 b/PZ13-feedback.m4
+new file mode 100644
+--- /dev/null
++++ b/PZ13-feedback.m4
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: BSD-3-Clause
++# Copyright, Linaro Ltd, 2023
++include(`audioreach/audioreach.m4')
++include(`audioreach/stream-subgraph.m4')
++include(`audioreach/device-subgraph.m4')
++include(`util/route.m4')
++include(`util/mixer.m4')
++include(`audioreach/tokens.m4')
++
++# Offline fixtures only. Keep the VI graph at 8 kHz in both cases.
++
++include(`audioreach/pz13-vi.m4')
++
++ifdef(`PZ13_TEST_CPS', `include(`audioreach/pz13-cps.m4')')dnl
+diff --git a/audioreach/pz13-vi.m4 b/audioreach/pz13-vi.m4
+new file mode 100644
+--- /dev/null
++++ b/audioreach/pz13-vi.m4
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: BSD-3-Clause
++# Copyright, Linaro Ltd, 2023
++# Offline only. Keep both microphone capture graphs intact.
++STREAM_SG_PCM_ADD(audioreach/pz13-packed.m4, FRONTEND_DAI_MULTIMEDIA7,
++    `S32_LE', 8000, 8000, 2, 2, 0x4017, 0x4017, 0x6100, `110000')
++DEVICE_SG_ADD(audioreach/subgraph-device-codec-dma-capture.m4, `WSA_CODEC_DMA_TX_0', WSA_CODEC_DMA_TX_0,
++    `S32_LE', 8000, 8000, 2, 2, LPAIF_INTF_TYPE_WSA, CODEC_INTF_IDX_TX0, 0, DATA_FORMAT_FIXED_POINT,
++    0x401a, 0x401a, 0x6110)
++STREAM_DEVICE_CAPTURE_MIXER(FRONTEND_DAI_MULTIMEDIA7, ``WSA_CODEC_DMA_TX_0'')
++STREAM_DEVICE_CAPTURE_ROUTE(FRONTEND_DAI_MULTIMEDIA7, ``MultiMedia7 Mixer'', ``WSA_CODEC_DMA_TX_0, device106.logger1'')
+diff --git a/audioreach/pz13-cps.m4 b/audioreach/pz13-cps.m4
+new file mode 100644
+--- /dev/null
++++ b/audioreach/pz13-cps.m4
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: BSD-3-Clause
++# Copyright, Linaro Ltd, 2023
++# Offline only. Requires free MultiMedia8 and WSA TX2.
++STREAM_SG_PCM_ADD(audioreach/pz13-packed.m4, FRONTEND_DAI_MULTIMEDIA8,
++    `S32_LE', 24000, 24000, 2, 2, 0x4015, 0x4015, 0x60e0, `110000')
++DEVICE_SG_ADD(audioreach/subgraph-device-codec-dma-capture.m4, `WSA_CODEC_DMA_TX_2', WSA_CODEC_DMA_TX_2,
++    `S32_LE', 24000, 24000, 2, 2, LPAIF_INTF_TYPE_WSA, CODEC_INTF_IDX_TX2, 0, DATA_FORMAT_FIXED_POINT,
++    0x4016, 0x4016, 0x60f0)
++STREAM_DEVICE_CAPTURE_MIXER(FRONTEND_DAI_MULTIMEDIA8, ``WSA_CODEC_DMA_TX_2'')
++STREAM_DEVICE_CAPTURE_ROUTE(FRONTEND_DAI_MULTIMEDIA8, ``MultiMedia8 Mixer'', ``WSA_CODEC_DMA_TX_2, device109.logger1'')
+diff --git a/audioreach/pz13-packed.m4 b/audioreach/pz13-packed.m4
+new file mode 100644
+--- /dev/null
++++ b/audioreach/pz13-packed.m4
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: MIT
++# Keep packed amplifier words out of the PCM converters.
++include(`util/pcm.m4')
++include(`audioreach/subgraph.m4')
++include(`audioreach/container.m4')
++include(`audioreach/module_log.m4')
++include(`audioreach/module_rdsh.m4')
++AR_PCM_CAPTURE(PCM_DAI_ID, PCM_FORMAT, PCM_MIN_RATE, PCM_MAX_RATE, PCM_MIN_CHANNELS, PCM_MAX_CHANNELS)
++AR_SUBGRAPH(1, PCM_DAI_ID, SG_IID_START, APM_SG_PERF_MODE_LOW_LATENCY, APM_SUB_GRAPH_DIRECTION_TX, APM_SUB_GRAPH_SID_AUDIO_RECORD)
++AR_CONTAINER(1, CONT_IID_START, APM_CONTAINER_TYPE_ID_GC, 8192, APM_CONT_GRAPH_POS_GLOBAL_DEV, APM_PROC_DOMAIN_ID_ADSP)
++AR_MODULE_LOG(1, 1, 1, MOD_IID_START, 1, 1, 1, 2, 0x000019af, 1, 0, eval(MOD_IID_START + 4))
++AR_MODULE_RDSH(1, 1, 1, eval(MOD_IID_START + 4), 1, 0, 1, 0, PCM_DAI_ID, NONE_IID)
++SectionGraph."NAME_PREFIX.1 Graph" {
++        index "1"
++        lines [
++                "NAME_PREFIX.logger1, , MultiMedia`'eval(PCM_DAI_ID + 1) Mixer"
++                "NAME_PREFIX.rdsh_ep1, , NAME_PREFIX.logger1"
++        ]
++}

@@ -1,0 +1,700 @@
+Subject: [RFC PATCH] ASoC: PZ13: share speaker and sensor release failures
+
+The two feedback paths and playback use one amplifier bus. Reject
+new binds and prepares after a failed release, including controller
+errors reported after machine hw_free. Preserve cleanup. Check only
+the released link's peripheral ports because the others may be live.
+
+Review after 51-59, alternative to 64-65. Offline tests only. Does
+not stop an active stream or verify electrical shutdown. Excluded
+from the series. No changes to gain or amplifier configuration.
+
+SPDX-License-Identifier: GPL-2.0
+Copyright (c) 2018-2023, Linaro Limited.
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2019, Linaro Limited
+Copyright (c) 2023, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1646,105 +1646,127 @@
+ 
+ 	guard(mutex)(&ctrl->port_lock);
+ 	/* Port 13 is exclusive to this master. Drain bank refreshes before clearing. */
+ 	if (stream->m_rt_count) {
+ 		sdw_stream_remove_master(&ctrl->bus, stream);
+ 		clear_bit(PZ13_CPS_PORT, &ctrl->port_mask);
+ 	}
+ 
+ 	/* If hw_free could not confirm zero, try once more at close. */
+ 	if (ctrl->cps_active) {
+ 		guard(mutex)(&ctrl->bus.bus_lock);
+ 
+ 		ret = pz13_cps_mode(ctrl, 0);
+ 		if (!ret) {
+ 			ctrl->cps_active = false;
+ 			ret = pz13_port_idle(ctrl, PZ13_CPS_PORT);
+ 		}
+ 		if (ret) {
+ 			ctrl->cps_fault = true;
+ 			dev_err(ctrl->dev, "CPS port stop unconfirmed: %d\n", ret);
+ 		}
+ 	}
+ 
+ 	return ret;
+ }
+ 
++/* The codec shutdown callback runs after the machine hw_free callback. */
++static bool pz13_wsa_blocked(struct qcom_swrm_ctrl *ctrl)
++{
++	if (!ctrl->pz13_cps)
++		return false;
++
++	guard(mutex)(&ctrl->port_lock);
++	guard(mutex)(&ctrl->bus.bus_lock);
++
++	return ctrl->cps_fault || ctrl->bus.bank_error;
++}
++
++static int qcom_swrm_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
++{
++	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
++
++	return pz13_wsa_blocked(ctrl) ? -EIO : 0;
++}
++
+ static int qcom_swrm_hw_params(struct snd_pcm_substream *substream,
+ 			       struct snd_pcm_hw_params *params,
+ 			      struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 	int ret;
++
++	if (pz13_wsa_blocked(ctrl))
++		return -EIO;
+ 
+ 	if (ctrl->pz13_cps && dai->id >= ctrl->num_dout_ports) {
+ 		bool vi = dai->id == PZ13_VI_LEFT - 1;
+ 
+ 		if ((!vi && dai->id != PZ13_CPS_PORT - 1) ||
+ 		    substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+ 		    params_rate(params) != (vi ? 8000 : 24000) || params_channels(params) != 2 ||
+ 		    params_format(params) != SNDRV_PCM_FORMAT_S32_LE)
+ 			return -EINVAL;
+ 		return pz13_feedback_alloc(ctrl, sruntime, vi);
+ 	}
+ 
+ 	ret = qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
+ 					   substream->stream);
+ 	if (ret)
+ 		qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 
+ 	return ret;
+ }
+ 
+ static int qcom_swrm_hw_free(struct snd_pcm_substream *substream,
+ 			     struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 
+ 	if (ctrl->pz13_cps && dai->id == PZ13_VI_LEFT - 1)
+ 		return pz13_vi_release(ctrl, sruntime);
+ 	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
+ 		return pz13_cps_release(ctrl, sruntime);
+ 
+ 	qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 	sdw_stream_remove_master(&ctrl->bus, sruntime);
+ 
+ 	return 0;
+ }
+ 
+ static int qcom_swrm_set_sdw_stream(struct snd_soc_dai *dai,
+ 				    void *stream, int direction)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 
+ 	if (ctrl->pz13_cps && stream) {
+ 		int i;
+ 
+-		if (dai->id >= ctrl->num_dout_ports && ctrl->cps_fault)
++		if (pz13_wsa_blocked(ctrl))
+ 			return -EIO;
+ 		for (i = 0; i < ctrl->nports; i++)
+ 			if (ctrl->sruntime[i] == stream || (i == dai->id && ctrl->sruntime[i]))
+ 				return -EBUSY;
+ 	}
+ 	ctrl->sruntime[dai->id] = stream;
+ 
+ 	return 0;
+ }
+ 
+ static void *qcom_swrm_get_sdw_stream(struct snd_soc_dai *dai, int direction)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 
+ 	return ctrl->sruntime[dai->id];
+ }
+ 
+ static int qcom_swrm_startup(struct snd_pcm_substream *substream,
+ 			     struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	int ret;
+ 
+ 	ret = pm_runtime_get_sync(ctrl->dev);
+ 	if (ret < 0 && ret != -EACCES) {
+ 		dev_err_ratelimited(ctrl->dev,
+@@ -1752,52 +1774,53 @@
+ 				    __func__, ret);
+ 		pm_runtime_put_noidle(ctrl->dev);
+ 		return ret;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ static void qcom_swrm_shutdown(struct snd_pcm_substream *substream,
+ 			       struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 
+ 	if (ctrl->pz13_cps && dai->id == PZ13_VI_LEFT - 1)
+ 		pz13_vi_release(ctrl, ctrl->sruntime[dai->id]);
+ 	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
+ 		pz13_cps_release(ctrl, ctrl->sruntime[dai->id]);
+ 
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+ 	pm_runtime_put_autosuspend(ctrl->dev);
+ 
+ }
+ 
+ static const struct snd_soc_dai_ops qcom_swrm_pdm_dai_ops = {
+ 	.hw_params = qcom_swrm_hw_params,
++	.prepare = qcom_swrm_prepare,
+ 	.hw_free = qcom_swrm_hw_free,
+ 	.startup = qcom_swrm_startup,
+ 	.shutdown = qcom_swrm_shutdown,
+ 	.set_stream = qcom_swrm_set_sdw_stream,
+ 	.get_stream = qcom_swrm_get_sdw_stream,
+ };
+ 
+ static const struct snd_soc_component_driver qcom_swrm_dai_component = {
+ 	.name = "soundwire",
+ };
+ 
+ static int qcom_swrm_register_dais(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	int num_dais = ctrl->num_dout_ports + ctrl->num_din_ports;
+ 	struct snd_soc_dai_driver *dais;
+ 	struct snd_soc_pcm_stream *stream;
+ 	struct device *dev = ctrl->dev;
+ 	int i;
+ 
+ 	ctrl->sruntime = devm_kcalloc(dev, num_dais, sizeof(*ctrl->sruntime), GFP_KERNEL);
+ 	if (!ctrl->sruntime)
+ 		return -ENOMEM;
+ 
+ 	ctrl->pz13_cps = of_machine_is_compatible("asus,proart-pz13") &&
+ 			 ctrl->version == SWRM_VERSION_2_0_0 &&
+ 			 ctrl->nports == PZ13_CPS_PORT && ctrl->num_dout_ports == 9;
+diff --git a/sound/soc/qcom/sdw.c b/sound/soc/qcom/sdw.c
+--- a/sound/soc/qcom/sdw.c
++++ b/sound/soc/qcom/sdw.c
+@@ -141,111 +141,110 @@
+ 		}
+ 	}
+ 
+ 	return 0;
+ 
+ err_set_stream:
+ 	qcom_snd_clear_wsa(substream, bound);
+ 	sdw_release_stream(sruntime);
+ 
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_startup);
+ 
+ int qcom_snd_sdw_prepare(struct snd_pcm_substream *substream,
+ 			 bool *stream_prepared)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sdw_stream_runtime *sruntime;
+ 	int ret;
+ 
+ 
+ 	if (!qcom_snd_is_sdw_dai(cpu_dai->id))
+ 		return 0;
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
++	if (IS_ERR(sruntime))
++		return PTR_ERR(sruntime);
+ 	if (!sruntime)
+-		return 0;
++		return *stream_prepared ? -ENODEV : 0;
+ 
+ 	if (*stream_prepared)
+ 		return 0;
+ 
+ 	ret = sdw_prepare_stream(sruntime);
+ 	if (ret)
+ 		return ret;
+ 
+ 	/**
+ 	 * NOTE: there is a strict hw requirement about the ordering of port
+ 	 * enables and actual WSA881x PA enable. PA enable should only happen
+ 	 * after soundwire ports are enabled if not DC on the line is
+ 	 * accumulated resulting in Click/Pop Noise
+ 	 * PA enable/mute are handled as part of codec DAPM and digital mute.
+ 	 */
+ 
+ 	ret = sdw_enable_stream(sruntime);
+ 	if (ret) {
+ 		sdw_deprepare_stream(sruntime);
+ 		return ret;
+ 	}
+ 	*stream_prepared  = true;
+ 
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_prepare);
+ 
+ struct sdw_stream_runtime *qcom_snd_sdw_get_stream(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *codec_dai;
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sdw_stream_runtime *sruntime;
+ 	int i;
+ 
+ 	if (!qcom_snd_is_sdw_dai(cpu_dai->id))
+ 		return NULL;
+ 
+ 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+ 		sruntime = snd_soc_dai_get_stream(codec_dai, substream->stream);
+ 		if (sruntime != ERR_PTR(-ENOTSUPP))
+ 			return sruntime;
+ 	}
+ 	return NULL;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_get_stream);
+ 
+ void qcom_snd_sdw_shutdown(struct snd_pcm_substream *substream)
+ {
+ 	struct sdw_stream_runtime *sruntime = qcom_snd_sdw_get_stream(substream);
+ 
+-	if (sruntime)
+-		qcom_snd_clear_wsa(substream, INT_MAX);
++	if (IS_ERR_OR_NULL(sruntime))
++		return;
++	qcom_snd_clear_wsa(substream, INT_MAX);
+ 	sdw_release_stream(sruntime);
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_shutdown);
+ 
+ int qcom_snd_sdw_hw_free(struct snd_pcm_substream *substream, bool *stream_prepared)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sdw_stream_runtime *sruntime;
+-
+-	if (!qcom_snd_is_sdw_dai(cpu_dai->id))
++	int stop, release;
++
++	if (!qcom_snd_is_sdw_dai(cpu_dai->id) || !*stream_prepared)
+ 		return 0;
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
+-	if (sruntime && *stream_prepared) {
+-		int stop = sdw_disable_stream(sruntime);
+-		int release = sdw_deprepare_stream(sruntime);
+-
+-		*stream_prepared = false;
+-		if ((stop || release) && qcom_pz13_feedback(cpu_dai->id)) {
+-			dev_err(cpu_dai->dev, "Feedback disable %d, deprepare %d\n", stop, release);
+-			return stop ?: release;
+-		}
+-	}
+-
+-	return 0;
++	*stream_prepared = false;
++	if (IS_ERR_OR_NULL(sruntime))
++		return sruntime ? PTR_ERR(sruntime) : -ENODEV;
++
++	stop = sdw_disable_stream(sruntime);
++	release = sdw_deprepare_stream(sruntime);
++	return stop ?: release;
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_sdw_hw_free);
+ MODULE_DESCRIPTION("Qualcomm ASoC SoundWire helper functions");
+ MODULE_LICENSE("GPL");
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -1,51 +1,54 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2023, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/soundwire/sdw.h>
++#include <linux/soundwire/sdw_registers.h>
++#include <linux/soundwire/sdw_type.h>
+ #include <sound/pcm.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ 
+ #include "common.h"
+ #include "qdsp6/q6afe.h"
+ #include "qdsp6/q6dsp-common.h"
+ #include "sdw.h"
+ #include "pz13-feedback.h"
+ 
+ struct x1e80100_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+ 	struct snd_soc_card *card;
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	bool jack_setup;
+-	bool feedback_fault;
++	bool wsa_fault;
+ };
+ 
+ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct snd_soc_jack *dp_jack = NULL;
+ 	int dp_pcm_id = 0;
+ 
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
+ 		/*
+ 		 * Set limit of -3 dB on Digital Volume and 0 dB on PA Volume
+ 		 * to reduce the risk of speaker damage until we have active
+ 		 * speaker protection in place.
+ 		 */
+ 		snd_soc_limit_volume(card, "WSA WSA_RX0 Digital Volume", 81);
+ 		snd_soc_limit_volume(card, "WSA WSA_RX1 Digital Volume", 81);
+ 		snd_soc_limit_volume(card, "WSA2 WSA_RX0 Digital Volume", 81);
+ 		snd_soc_limit_volume(card, "WSA2 WSA_RX1 Digital Volume", 81);
+ 		snd_soc_limit_volume(card, "SpkrLeft PA Volume", 6);
+ 		snd_soc_limit_volume(card, "SpkrRight PA Volume", 6);
+ 		snd_soc_limit_volume(card, "WooferLeft PA Volume", 6);
+ 		snd_soc_limit_volume(card, "TweeterLeft PA Volume", 6);
+@@ -108,101 +111,214 @@
+ 	switch (num) {
+ 	case 1:
+ 		ch_map[0] = PCM_CHANNEL_FC;
+ 		break;
+ 	case 2:
+ 		ch_map[0] = PCM_CHANNEL_FL;
+ 		ch_map[1] = PCM_CHANNEL_FR;
+ 		break;
+ 	case 3:
+ 		ch_map[0] = PCM_CHANNEL_FL;
+ 		ch_map[1] = PCM_CHANNEL_FR;
+ 		ch_map[2] = PCM_CHANNEL_FC;
+ 		break;
+ 	case 4:
+ 		ch_map[0] = PCM_CHANNEL_FL;
+ 		ch_map[1] = PCM_CHANNEL_LB;
+ 		ch_map[2] = PCM_CHANNEL_FR;
+ 		ch_map[3] = PCM_CHANNEL_RB;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++/* Only the three links on the PZ13 amplifier bus share this fault. */
++static bool pz13_wsa_link(int id)
++{
++	return (id == WSA_CODEC_DMA_RX_0 || id == WSA_CODEC_DMA_TX_0 ||
++		id == WSA_CODEC_DMA_TX_2) && of_machine_is_compatible("asus,proart-pz13");
++}
++
++static void pz13_wsa_fault(struct snd_soc_pcm_runtime *rtd, int ret)
++{
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (!data->wsa_fault)
++		dev_err(rtd->dev, "PZ13 amplifier bus blocked after error %d\n", ret);
++	data->wsa_fault = true;
++}
++
+ static int x1e80100_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	unsigned int channels = substream->runtime->channels;
+ 	unsigned int rx_slot[4];
+-	int ret;
++	bool wsa = pz13_wsa_link(cpu_dai->id);
++	int ret;
++
++	if (wsa && data->wsa_fault)
++		return -EIO;
+ 
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
+ 		ret = x1e80100_snd_hw_map_channels(rx_slot, channels);
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
+ 						  channels, rx_slot);
+ 		if (ret)
+ 			return ret;
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ 
+-	if (pz13_feedback_port(cpu_dai->id)) {
+-		if (data->feedback_fault)
+-			return -EIO;
+-		if (IS_ERR_OR_NULL(qcom_snd_sdw_get_stream(substream)))
++	ret = qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
++	if (wsa && (ret || !data->stream_prepared[cpu_dai->id])) {
++		ret = ret ?: -ENODEV;
++		pz13_wsa_fault(rtd, ret);
++	}
++
++	return ret;
++}
++
++static int pz13_expect(struct sdw_slave *slave, unsigned int num, u32 reg, int expected)
++{
++	int ret;
++
++	if (READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++	    READ_ONCE(slave->dev_num) != num)
++		return -ESTALE;
++
++	ret = sdw_read_no_pm(slave, reg);
++	if (ret < 0)
++		return ret;
++
++	return ret == expected ? 0 : -EIO;
++}
++
++static int x1e80100_pz13_check_slave(struct sdw_slave *slave, int link)
++{
++	const unsigned int num = READ_ONCE(slave->dev_num);
++	const unsigned int id = 0x20 | slave->id.unique_id;
++	/* Other streams may still own the remaining ports. */
++	const unsigned int first = link == WSA_CODEC_DMA_RX_0 ? 1 :
++				   link == WSA_CODEC_DMA_TX_0 ? 5 : 6;
++	const unsigned int last = first == 1 ? 4 : first;
++	unsigned int port;
++	int ret;
++
++	if (!num || num > SDW_MAX_DEVICES || !slave->probed)
++		return -ENODEV;
++
++	ret = pz13_expect(slave, num, SDW_SCP_DEVNUMBER, num);
++	if (!ret)
++		ret = pz13_expect(slave, num, SDW_SCP_DEVID_0, id);
++	for (port = first; !ret && port <= last; port++) {
++		ret = pz13_expect(slave, num, SDW_DPN_CHANNELEN_B0(port), 0);
++		if (!ret)
++			ret = pz13_expect(slave, num, SDW_DPN_CHANNELEN_B1(port), 0);
++	}
++	if (!ret)
++		ret = pz13_expect(slave, num, SDW_SCP_DEVID_0, id);
++	if (!ret)
++		ret = pz13_expect(slave, num, SDW_SCP_DEVNUMBER, num);
++	if (ret)
++		return ret;
++
++	if (READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++	    READ_ONCE(slave->dev_num) != num)
++		return -ESTALE;
++
++	return num;
++}
++
++static int x1e80100_pz13_check_release(struct snd_soc_pcm_runtime *rtd, int link)
++{
++	struct snd_soc_dai *dai;
++	unsigned int seen = 0;
++	int i, ret, prev = 0;
++
++	for_each_rtd_codec_dais(rtd, i, dai) {
++		struct sdw_slave *slave;
++		unsigned int id;
++
++		if (!is_sdw_slave(dai->dev))
++			continue;
++
++		slave = dev_to_sdw_dev(dai->dev);
++		id = slave->id.unique_id;
++		if (slave->id.mfg_id != 0x217 || slave->id.part_id != 0x204 ||
++		    id > 1 || (seen & BIT(id)))
+ 			return -ENODEV;
+-	}
+-
+-	ret = qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
+-	if (ret && pz13_feedback_port(cpu_dai->id))
+-		data->feedback_fault = true;
+-
+-	return ret;
+-}
++
++		ret = pm_runtime_get_if_in_use(dai->dev);
++		if (ret <= 0)
++			return ret ?: -EAGAIN;
++
++		ret = -EAGAIN;
++		if (mutex_trylock(&slave->sdw_dev_lock)) {
++			ret = x1e80100_pz13_check_slave(slave, link);
++			mutex_unlock(&slave->sdw_dev_lock);
++		}
++		pm_runtime_put_noidle(dai->dev);
++		if (ret < 0)
++			return ret;
++		if (ret == prev)
++			return -ESTALE;
++		prev = ret;
++		seen |= BIT(id);
++	}
++
++	return seen == (BIT(0) | BIT(1)) ? 0 : -ENODEV;
++}
++
+ 
+ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+-	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+-	int ret;
+-
+-	ret = qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+-	if (ret && pz13_feedback_port(cpu_dai->id))
+-		data->feedback_fault = true;
++	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
++	bool prepared = data->stream_prepared[id];
++	int ret;
++
++	ret = qcom_snd_sdw_hw_free(substream, &data->stream_prepared[id]);
++	if (!prepared || !pz13_wsa_link(id))
++		return ret;
++
++	if (!ret)
++		ret = x1e80100_pz13_check_release(rtd, id);
++	if (ret)
++		pz13_wsa_fault(rtd, ret);
+ 
+ 	return ret;
+ }
+ 
+ static int pz13_capture_link(struct snd_soc_dai_link *link)
+ {
+ 	struct snd_soc_dai_link_component *codec = link->codecs;
+ 	int i;
+ 
+ 	if (!link->no_pcm || link->num_codecs != 4 ||
+ 	    codec[0].of_node == codec[1].of_node)
+ 		return -EINVAL;
+ 
+ 	/* The zero-cell amplifier binding resolves to its playback DAI. */
+ 	for (i = 0; i < 2; i++)
+ 		if (!of_device_is_compatible(codec[i].of_node, "sdw20217020400"))
+ 			return -EINVAL;
+ 
+ 	codec[0].dai_name = link->id == WSA_CODEC_DMA_TX_0 ? "VI" : "CPS";
+ 	codec[1].dai_name = codec[0].dai_name;
+ 	link->capture_only = 1;
+ 	link->ignore_suspend = 0;
+ 	return 0;
+ }
+ 
+ static int pz13_capture_ready(struct snd_soc_pcm_runtime *rtd)
+@@ -231,65 +347,65 @@
+ 		if (strcmp(snd_soc_dai_name(dai), names[vi][i]) ||
+ 		    dai->driver->playback.channels_max)
+ 			return -EINVAL;
+ 
+ 		/* The existing VI macro also serves wider configurations. */
+ 		if (vi && i == 3) {
+ 			if (caps->channels_min > 2 || caps->channels_max < 2 ||
+ 			    !(caps->rates & rate) || !(caps->formats & SNDRV_PCM_FMTBIT_S32_LE))
+ 				return -EINVAL;
+ 		} else if (caps->channels_min != 2 || caps->channels_max != 2 ||
+ 			   caps->rates != rate || caps->formats != SNDRV_PCM_FMTBIT_S32_LE) {
+ 			return -EINVAL;
+ 		}
+ 	}
+ 
+ 	dai = snd_soc_rtd_to_codec(rtd, 3);
+ 	ret = snd_soc_dai_get_channel_map(dai, &count, &mask, NULL, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+ 	return count == 2 && mask == 3 ? 0 : -EINVAL;
+ }
+ 
+ static int x1e80100_snd_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+-	const struct pz13_feedback *p = pz13_feedback_port(snd_soc_rtd_to_cpu(rtd, 0)->id);
+-	int ret;
+-
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
++	const struct pz13_feedback *p = pz13_feedback_port(id);
++	int ret;
++
++	if (data->wsa_fault && pz13_wsa_link(id))
++		return -EIO;
+ 	if (p) {
+-		struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+-
+ 		if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
+ 			return -EINVAL;
+ 		ret = pz13_feedback_route(rtd, p);
+ 		if (ret)
+ 			return ret;
+-		if (data->feedback_fault)
+-			return -EIO;
+ 		ret = pz13_capture_ready(rtd);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+ 	return qcom_snd_sdw_startup(substream);
+ }
+ 
+ static const struct snd_soc_ops x1e80100_be_ops = {
+ 	.startup = x1e80100_snd_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,
+ };
+ 
+ static int x1e80100_add_be_ops(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_dai_link *link;
+ 	int i;
+ 
+ 	for_each_card_prelinks(card, i, link) {
+ 		if (pz13_feedback_port(link->id) && pz13_capture_link(link))
+ 			return -EINVAL;
+ 		if (link->no_pcm == 1) {
+ 			link->init = x1e80100_snd_init;
+ 			link->be_hw_params_fixup = x1e80100_be_hw_params_fixup;

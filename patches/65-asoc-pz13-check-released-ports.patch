@@ -1,0 +1,146 @@
+Subject: [RFC PATCH] ASoC: x1e80100: check both PZ13 speaker banks after hw_free
+
+The controller queues unicast writes without a per-write reply.
+On a prepared PZ13 speaker stream, check the four peripheral playback
+ports on each amplifier after successful SoundWire teardown. Stop
+alone leaves the channels configured. Limit reads to active devices,
+check identities around the port reads and block retries on failure.
+
+Requires review 64. Simulation only. A stale zero, transient failure,
+or a later reset can defeat or falsely trip this check. It does not
+verify analog mute or clear a fault. Excluded from the series.
+
+SPDX-License-Identifier: GPL-2.0
+Copyright (c) 2023, Linaro Limited
+---
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index a3ad96c..799792c 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -1,17 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2023, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/pm_runtime.h>
+ #include <linux/platform_device.h>
+ #include <linux/soundwire/sdw.h>
++#include <linux/soundwire/sdw_registers.h>
++#include <linux/soundwire/sdw_type.h>
+ #include <sound/pcm.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ 
+ #include "common.h"
+ #include "qdsp6/q6afe.h"
+ #include "qdsp6/q6dsp-common.h"
+ #include "sdw.h"
+@@ -188,16 +191,104 @@ static int x1e80100_snd_prepare(struct snd_pcm_substream *substream)
+ 	return ret;
+ }
+ 
++/* Only playback ports 1 through 4 should be clear after hw_free. */
++static int x1e80100_pz13_check_slave(struct sdw_slave *slave)
++{
++	const unsigned int num = READ_ONCE(slave->dev_num);
++	const unsigned int id = 0x20 | slave->id.unique_id;
++	const struct {
++		unsigned int reg;
++		unsigned int expected;
++	} checks[] = {
++		{ SDW_SCP_DEVNUMBER, num }, { SDW_SCP_DEVID_0, id },
++		{ SDW_DPN_CHANNELEN_B0(1), 0 }, { SDW_DPN_CHANNELEN_B1(1), 0 },
++		{ SDW_DPN_CHANNELEN_B0(2), 0 }, { SDW_DPN_CHANNELEN_B1(2), 0 },
++		{ SDW_DPN_CHANNELEN_B0(3), 0 }, { SDW_DPN_CHANNELEN_B1(3), 0 },
++		{ SDW_DPN_CHANNELEN_B0(4), 0 }, { SDW_DPN_CHANNELEN_B1(4), 0 },
++		{ SDW_SCP_DEVID_0, id }, { SDW_SCP_DEVNUMBER, num },
++	};
++	unsigned int i;
++	int ret;
++
++	if (!num || num > SDW_MAX_DEVICES || !slave->probed)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(checks); i++) {
++		if (READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++		    READ_ONCE(slave->dev_num) != num)
++			return -ESTALE;
++
++		ret = sdw_read_no_pm(slave, checks[i].reg);
++		if (ret < 0)
++			return ret;
++		if (ret != checks[i].expected)
++			return -EIO;
++	}
++
++	if (READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++	    READ_ONCE(slave->dev_num) != num)
++		return -ESTALE;
++
++	return num;
++}
++
++static int x1e80100_pz13_check_release(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *dai;
++	unsigned int seen = 0;
++	int i, ret, prev = 0;
++
++	for_each_rtd_codec_dais(rtd, i, dai) {
++		struct sdw_slave *slave;
++		unsigned int id;
++
++		if (!is_sdw_slave(dai->dev))
++			continue;
++
++		slave = dev_to_sdw_dev(dai->dev);
++		id = slave->id.unique_id;
++		if (slave->id.mfg_id != 0x217 || slave->id.part_id != 0x204 ||
++		    id > 1 || (seen & BIT(id)))
++			return -ENODEV;
++
++		ret = pm_runtime_get_if_in_use(dai->dev);
++		if (ret <= 0)
++			return ret ?: -EAGAIN;
++
++		ret = -EAGAIN;
++		if (mutex_trylock(&slave->sdw_dev_lock)) {
++			ret = x1e80100_pz13_check_slave(slave);
++			mutex_unlock(&slave->sdw_dev_lock);
++		}
++		pm_runtime_put_noidle(dai->dev);
++		if (ret < 0)
++			return ret;
++		if (ret == prev)
++			return -ESTALE;
++		prev = ret;
++		seen |= BIT(id);
++	}
++
++	return seen == (BIT(0) | BIT(1)) ? 0 : -ENODEV;
++}
++
+ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	bool prepared = data->stream_prepared[cpu_dai->id];
+ 	int ret;
+ 
+ 	ret = qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+-	if (ret && x1e80100_pz13_speaker(substream))
++	if (!prepared || !x1e80100_pz13_speaker(substream))
++		return ret;
++
++	/* Queuing a unicast write does not confirm that it took effect. */
++	if (!ret)
++		ret = x1e80100_pz13_check_release(rtd);
++	if (ret)
+ 		x1e80100_speaker_fault(data, ret);
+ 
+ 	return ret;
+ }

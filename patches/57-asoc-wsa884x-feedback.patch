@@ -1,0 +1,293 @@
+Subject: [RFC PATCH] ASoC: wsa884x: separate PZ13 voltage and supply sources
+
+After review 53. Reserve the two amplifier source ports independently
+and exclude both from the playback port list. Keep the CPS DAI at ID 1.
+Require a fresh capture after hw_free. No amplifier register changes.
+
+Review only. Needs a separate WSA TX0 link and controller support.
+Excluded from the series.
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -725,17 +725,23 @@
+  */
+ #define WSA884X_LOW_TEMP_THRESHOLD	5
+ #define WSA884X_HIGH_TEMP_THRESHOLD	45
+ 
++struct wsa884x_feedback {
++	struct sdw_stream_runtime *stream;
++	bool used;
++	bool attached;
++};
++
+ struct wsa884x_priv {
+ 	struct regmap *regmap;
+ 	struct device *dev;
+ 	struct regulator_bulk_data supplies[WSA884X_SUPPLIES_NUM];
+ 	struct sdw_slave *slave;
+ 	struct sdw_stream_config sconfig;
+ 	struct sdw_stream_runtime *sruntime;
+-	struct sdw_stream_runtime *cps_stream;
+-	bool cps_used;
++	struct wsa884x_feedback cps;
++	struct wsa884x_feedback vi;
+ 	struct sdw_port_config port_config[WSA884X_MAX_SWR_PORTS];
+ 	struct gpio_desc *sd_n;
+ 	struct reset_control *sd_reset;
+ 	bool port_prepared[WSA884X_MAX_SWR_PORTS];
+@@ -874,14 +880,24 @@
+ 		.read_only_wordlength = true,
+ 	}
+ };
+ 
+-static struct sdw_dpn_prop wsa884x_cps_source = {
+-	.num = WSA884X_PORT_CPS + 1,
+-	.type = SDW_DPN_FULL,
+-	.min_ch = 1,
+-	.max_ch = 1,
+-	.simple_ch_prep_sm = true,
++static struct sdw_dpn_prop wsa884x_sources[] = {
++	{
++		.num = WSA884X_PORT_VISENSE + 1,
++		.type = SDW_DPN_SIMPLE,
++		.min_ch = 2,
++		.max_ch = 2,
++		.simple_ch_prep_sm = true,
++		.read_only_wordlength = true,
++	},
++	{
++		.num = WSA884X_PORT_CPS + 1,
++		.type = SDW_DPN_FULL,
++		.min_ch = 1,
++		.max_ch = 1,
++		.simple_ch_prep_sm = true,
++	},
+ };
+ 
+ static const struct sdw_port_config wsa884x_pconfig[WSA884X_MAX_SWR_PORTS] = {
+ 	[WSA884X_PORT_DAC] = {
+@@ -1645,9 +1661,9 @@
+ 	int portidx = mixer->reg;
+ 
+ 	if (ucontrol->value.integer.value[0]) {
+ 		if (portidx == WSA884X_PORT_CPS &&
+-		    wsa884x->slave->prop.src_dpn_prop == &wsa884x_cps_source)
++		    wsa884x->slave->prop.src_dpn_prop == wsa884x_sources)
+ 			return -EINVAL;
+ 
+ 		if (wsa884x->port_enable[portidx])
+ 			return 0;
+@@ -1792,9 +1808,10 @@
+ 	int i;
+ 
+ 	wsa884x->active_ports = 0;
+ 	for (i = 0; i < WSA884X_MAX_SWR_PORTS; i++) {
+-		if (!wsa884x->port_enable[i])
++		if (!wsa884x->port_enable[i] ||
++		    (wsa884x->slave->prop.source_ports & BIT(i + 1)))
+ 			continue;
+ 
+ 		wsa884x->port_config[wsa884x->active_ports] = wsa884x_pconfig[i];
+ 		wsa884x->active_ports++;
+@@ -1845,8 +1862,11 @@
+ 			      void *stream, int direction)
+ {
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
+ 
++	if (stream && (stream == wsa884x->cps.stream || stream == wsa884x->vi.stream))
++		return -EBUSY;
++
+ 	wsa884x->sruntime = stream;
+ 
+ 	return 0;
+ }
+@@ -1859,67 +1879,101 @@
+ 	.mute_unmute_on_trigger = true,
+ };
+ 
+ /* Keep feedback independent of the playback DAI and its PA mute callback. */
+-static int wsa884x_cps_set_stream(struct snd_soc_dai *dai, void *stream, int direction)
++enum {
++	WSA884X_DAI_CPS = 1,
++	WSA884X_DAI_VI,
++};
++
++static struct wsa884x_feedback *wsa884x_feedback_for(struct snd_soc_dai *dai)
+ {
+ 	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
+ 
+-	if (direction != SNDRV_PCM_STREAM_CAPTURE)
++	return dai->id == WSA884X_DAI_VI ? &wsa->vi : &wsa->cps;
++}
++
++static int wsa884x_feedback_free(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
++{
++	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
++	struct wsa884x_feedback *fb = wsa884x_feedback_for(dai);
++	int ret;
++
++	if (!fb->attached)
++		return 0;
++
++	ret = sdw_stream_remove_slave(wsa->slave, fb->stream);
++	if (!ret)
++		fb->attached = false;
++
++	return ret;
++}
++
++static int wsa884x_feedback_set_stream(struct snd_soc_dai *dai, void *stream, int direction)
++{
++	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
++	struct wsa884x_feedback *fb = wsa884x_feedback_for(dai);
++	int ret;
++
++	if (direction != SNDRV_PCM_STREAM_CAPTURE || IS_ERR(stream))
+ 		return -EINVAL;
+-	if (stream && wsa->cps_stream)
++	if (stream && (fb->stream || stream == wsa->sruntime ||
++		       stream == wsa->cps.stream || stream == wsa->vi.stream))
+ 		return -EBUSY;
+-	if (!stream && wsa->cps_used)
+-		sdw_stream_remove_slave(wsa->slave, wsa->cps_stream);
+-	wsa->cps_stream = stream;
+-	wsa->cps_used = false;
+-
++
++	ret = wsa884x_feedback_free(NULL, dai);
++	if (ret)
++		return ret;
++
++	fb->stream = stream;
++	fb->used = false;
+ 	return 0;
+ }
+ 
+-static int wsa884x_cps_hw_params(struct snd_pcm_substream *substream,
+-				 struct snd_pcm_hw_params *params, struct snd_soc_dai *dai)
++static int wsa884x_feedback_params(struct snd_pcm_substream *substream,
++				   struct snd_pcm_hw_params *params, struct snd_soc_dai *dai)
+ {
+ 	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
++	struct wsa884x_feedback *fb = wsa884x_feedback_for(dai);
++	bool vi = dai->id == WSA884X_DAI_VI;
++	struct sdw_port_config port = {
++		.num = vi ? WSA884X_PORT_VISENSE + 1 : WSA884X_PORT_CPS + 1,
++		.ch_mask = 3,
++	};
+ 	struct sdw_stream_config cfg = {
+ 		.direction = SDW_DATA_DIR_TX,
+-		.type = SDW_STREAM_PCM,
+-		.frame_rate = 24000,
+-		.ch_count = 1,
+-		.bps = 25,
++		.type = vi ? SDW_STREAM_PDM : SDW_STREAM_PCM,
++		.frame_rate = vi ? 8000 : 24000,
++		.ch_count = vi ? 2 : 1,
++		.bps = vi ? 1 : 25,
+ 	};
+ 	int ret;
+ 
+-	if (IS_ERR_OR_NULL(wsa->cps_stream) || wsa->cps_stream == wsa->sruntime ||
++	if (IS_ERR_OR_NULL(fb->stream) || fb->stream == wsa->sruntime ||
++	    (vi && !wsa->port_enable[WSA884X_PORT_VISENSE]) ||
+ 	    substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+-	    params_rate(params) != 24000 || params_channels(params) != 2 ||
++	    params_rate(params) != cfg.frame_rate || params_channels(params) != 2 ||
+ 	    params_format(params) != SNDRV_PCM_FORMAT_S32_LE)
+ 		return -EINVAL;
+ 
+ 	/* Stream channel counts accumulate across hw_params. Require a fresh open. */
+-	if (wsa->cps_used)
++	if (fb->used)
+ 		return -EBUSY;
+-	wsa->cps_used = true;
+-
+-	ret = sdw_stream_add_slave(wsa->slave, &cfg, &wsa884x_pconfig[WSA884X_PORT_CPS],
+-				   1, wsa->cps_stream);
++	fb->used = true;
++
++	ret = sdw_stream_add_slave(wsa->slave, &cfg, &port, 1, fb->stream);
+ 	if (ret)
+-		sdw_stream_remove_slave(wsa->slave, wsa->cps_stream);
++		sdw_stream_remove_slave(wsa->slave, fb->stream);
++	else
++		fb->attached = true;
+ 
+ 	return ret;
+ }
+ 
+-static int wsa884x_cps_hw_free(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+-{
+-	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
+-
+-	return sdw_stream_remove_slave(wsa->slave, wsa->cps_stream);
+-}
+-
+-static const struct snd_soc_dai_ops wsa884x_cps_ops = {
+-	.hw_params = wsa884x_cps_hw_params,
+-	.hw_free = wsa884x_cps_hw_free,
+-	.set_stream = wsa884x_cps_set_stream,
++static const struct snd_soc_dai_ops wsa884x_feedback_ops = {
++	.hw_params = wsa884x_feedback_params,
++	.hw_free = wsa884x_feedback_free,
++	.set_stream = wsa884x_feedback_set_stream,
+ };
+ 
+ static struct snd_soc_dai_driver wsa884x_dais[] = {
+ 	{
+@@ -1936,17 +1990,29 @@
+ 		.ops = &wsa884x_dai_ops,
+ 	},
+ 	{
+ 		.name = "CPS",
+-		.id = 1,
++		.id = WSA884X_DAI_CPS,
+ 		.capture = {
+ 			.stream_name = "CPS Capture",
+ 			.rates = SNDRV_PCM_RATE_24000,
+ 			.formats = SNDRV_PCM_FMTBIT_S32_LE,
+ 			.channels_min = 2,
+ 			.channels_max = 2,
+ 		},
+-		.ops = &wsa884x_cps_ops,
++		.ops = &wsa884x_feedback_ops,
++	},
++	{
++		.name = "VI",
++		.id = WSA884X_DAI_VI,
++		.capture = {
++			.stream_name = "VI Capture",
++			.rates = SNDRV_PCM_RATE_8000,
++			.formats = SNDRV_PCM_FMTBIT_S32_LE,
++			.channels_min = 2,
++			.channels_max = 2,
++		},
++		.ops = &wsa884x_feedback_ops,
+ 	},
+ };
+ 
+ static int wsa884x_get_temp(struct wsa884x_priv *wsa884x, long *temp)
+@@ -2187,11 +2253,15 @@
+ 	pdev->prop.simple_clk_stop_capable = true;
+ 	pdev->prop.sink_dpn_prop = wsa884x_sink_dpn_prop;
+ 	if (of_machine_is_compatible("asus,proart-pz13") &&
+ 	    pdev->m_port_map[WSA884X_PORT_CPS + 1] == 13) {
+-		pdev->prop.sink_ports = GENMASK(WSA884X_PORT_CPS, 1);
+-		pdev->prop.source_ports = BIT(WSA884X_PORT_CPS + 1);
+-		pdev->prop.src_dpn_prop = &wsa884x_cps_source;
++		if (pdev->id.unique_id > 1 ||
++		    pdev->m_port_map[WSA884X_PORT_VISENSE + 1] != 10 + pdev->id.unique_id)
++			return -EINVAL;
++
++		pdev->prop.sink_ports = GENMASK(WSA884X_PORT_VISENSE, 1);
++		pdev->prop.source_ports = BIT(WSA884X_PORT_VISENSE + 1) | BIT(WSA884X_PORT_CPS + 1);
++		pdev->prop.src_dpn_prop = wsa884x_sources;
+ 		num_dais = ARRAY_SIZE(wsa884x_dais);
+ 	}
+ 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY;
+ 

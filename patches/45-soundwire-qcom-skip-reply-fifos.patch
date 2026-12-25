@@ -1,0 +1,54 @@
+Subject: [RFC PATCH] soundwire: qcom: skip read FIFOs in the debugfs register dump
+
+Reading the data register can take a reply away from a transfer or
+cause an underflow on an empty queue. The single-record debugfs dump
+walks the whole range again on each seq_file buffer resize. Exclude
+the legacy data address and both v2 EE windows reached by the walk,
+including the window not selected for this CPU.
+
+The PZ13 logged underflows during diagnostic dumps. A host model
+reproduced six FIFO reads per dump. Causality needs an on-device
+comparison. No transfer or interrupt behavior is changed here.
+
+Review only. Outside the PZ13 kernel series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1590,28 +1590,34 @@
+ {
+ 	struct qcom_swrm_ctrl *ctrl = s_file->private;
+ 	int reg, reg_val, ret;
+ 
+ 	ret = pm_runtime_get_sync(ctrl->dev);
+ 	if (ret < 0 && ret != -EACCES) {
+ 		dev_err_ratelimited(ctrl->dev,
+ 				    "pm_runtime_get_sync failed in %s, ret %d\n",
+ 				    __func__, ret);
+ 		pm_runtime_put_noidle(ctrl->dev);
+ 		return ret;
+ 	}
+ 
+ 	for (reg = 0; reg <= ctrl->max_reg; reg += 4) {
++		/* Reading a reply FIFO consumes data, even from debugfs. */
++		if (reg == SWRM_V1_3_CMD_FIFO_RD_FIFO_ADDR ||
++		    reg == SWRM_V2_0_CMD_FIFO_RD_FIFO_ADDR ||
++		    reg == SWRM_V2_0_CMD_FIFO_RD_FIFO_ADDR - SWRM_V2_REG_EE_STRIDE)
++			continue;
++
+ 		ctrl->reg_read(ctrl, reg, &reg_val);
+ 		seq_printf(s_file, "0x%.3x: 0x%.2x\n", reg, reg_val);
+ 	}
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+ 	pm_runtime_put_autosuspend(ctrl->dev);
+ 
+ 
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(swrm_reg);
+ #endif
+ 
+ static int qcom_swrm_probe(struct platform_device *pdev)
+ {

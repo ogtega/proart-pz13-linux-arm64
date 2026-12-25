@@ -7,12 +7,15 @@ local function speaker (target)
   local node = target:get_associated_proxy ("node")
   if not node then return false end
   local p = node.properties
+  if p["media.class"] ~= "Audio/Sink" then return false end
+  if p["node.name"] == "pz13.music.input" then
+    return p["filter.smart.name"] == "pz13.music" and p["filter.smart"] == "true"
+  end
   -- Match the ALSA monitor's .2 through .99 suffixes, as in the EQ rule.
   local name = p["node.name"] or ""
   local base, suffix = name:match ("^(.*)%.([1-9]%d?)$")
   if suffix and suffix ~= "1" then name = base end
-  return p["media.class"] == "Audio/Sink"
-     and p["api.alsa.card.name"] == "X1P42100-ASUS-ProArt-PZ13"
+  return p["api.alsa.card.name"] == "X1P42100-ASUS-ProArt-PZ13"
      and p["device.profile.name"] == "HiFi: Speaker: sink"
      and name == "alsa_output.platform-sound.HiFi__Speaker__sink"
 end

@@ -9,8 +9,9 @@ import tempfile
 import unittest
 
 from scripts.speaker_travel import (
-    burst_allowance, gain_interval, motion_peaks, passive_tone_bound, period_peaks,
-    position_ceiling, sample_ceiling, switching_ceiling,
+    burst_allowance, gain_interval, motion_coefficients, motion_peaks,
+    passive_tone_bound, period_peaks, position_ceiling, sample_ceiling,
+    switching_ceiling,
 )
 
 
@@ -230,6 +231,30 @@ class TravelTests(unittest.TestCase):
                       (silence, direct, 1, 1)]
             w = round(32768 * (1 - math.cos(math.pi * (i + .5) / 24))) / 65536
             self.assertEqual(list(motion_peaks(blocks)), [0, .5 + w, 0])
+
+    def test_motion_parameters_change_at_constant_resistance(self):
+        q = 1 << 24
+        model = dict(series_q24=q, mass_q24=q, scale_q27=1 << 27)
+        words = [q, q, q, 4*q]
+        low = motion_coefficients(words, **model)
+        self.assertEqual(low, (1/4760, 2/4760, 1/4760, -9200/4760, 4472/4760))
+        full = motion_coefficients(words, rate=48000, **model)
+        self.assertEqual(full, (1/18728, 2/18728, 1/18728, -36848/18728, 18152/18728))
+        for i in (1, 2, 3):
+            changed = words.copy()
+            changed[i] *= 2
+            self.assertNotEqual(motion_coefficients(changed, **model), low)
+
+    def test_invalid_motion_parameters(self):
+        q = 1 << 24
+        model = dict(series_q24=0, mass_q24=q, scale_q27=1 << 27)
+        for words in ([q]*3, [q]*5, [q, 0, q, q], [True, q, q, q], [q, q, q, 1 << 31]):
+            with self.assertRaises(ValueError):
+                motion_coefficients(words, **model)
+        for bad in (dict(rate=8000), dict(mass_q24=0), dict(series_q24=-1),
+                    dict(scale_q27=math.nan)):
+            with self.assertRaises(ValueError):
+                motion_coefficients([q]*4, **{**model, **bad})
 
     def test_motion_carries_filter_state_across_blocks(self):
         # The last sample creates two delayed terms in the next block.

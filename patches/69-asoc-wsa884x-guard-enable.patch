@@ -1,0 +1,379 @@
+Subject: [RFC PATCH] ASoC: wsa884x: keep PZ13 amplifier starts out of cache replay
+
+A retained amplifier can still be on after a failed mute. Do not
+request watchdog disable on power-down. Clear the enable bit
+before cache sync and keep explicit starts out of the cache.
+
+Review only after reference 60, as an alternative to 44. Tested with
+a simulated bus. Check the existing gain-enable transition across
+mute to reject stale idle snapshots. Selectively stale PA status
+can still hide a lost mute.
+The identity bytes, status timing and trigger locking need validation.
+A contradictory stop blocks reuse until reprobe. Idle watchdog
+behavior is unknown. Suppress the intrusive hwmon transaction on
+this board. Excluded from the public series.
+
+Codec SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -11,10 +11,11 @@
+ #include <linux/hwmon.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+@@ -738,10 +739,14 @@
+ 	bool port_prepared[WSA884X_MAX_SWR_PORTS];
+ 	bool port_enable[WSA884X_MAX_SWR_PORTS];
+ 	int active_ports;
+ 	int dev_mode;
+ 	bool hw_init;
++	bool pz13;
++	bool armed;
++	bool pa_fault;
++	u8 expected_pa;
+ 	/*
+ 	 * Protects temperature reading code (related to speaker protection) and
+ 	 * fields: temperature and pa_on.
+ 	 */
+ 	struct mutex sp_lock;
+@@ -1535,30 +1540,240 @@
+ 	wsa884x_set_gain_parameters(wsa884x);
+ 
+ 	wsa884x->hw_init = true;
+ }
+ 
++/* PZ13 only. All PA operations run under the slave status lock. */
++static int wsa884x_pz13_check(struct wsa884x_priv *wsa, unsigned int reg,
++			     unsigned int mask, unsigned int expected)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read_bypassed(wsa->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	return (val & mask) == expected ? 0 : -EIO;
++}
++
++static int wsa884x_pz13_identity(struct wsa884x_priv *wsa)
++{
++	int ret;
++
++	ret = wsa884x_pz13_check(wsa, WSA884X_CHIP_ID2, 0xff, 4);
++	if (ret)
++		return ret;
++
++	return wsa884x_pz13_check(wsa, WSA884X_BUS_ID, 0xff, wsa->slave->id.unique_id);
++}
++
++static bool wsa884x_pz13_same(struct sdw_slave *slave, unsigned int num)
++{
++	return READ_ONCE(slave->dev_num) == num &&
++	       READ_ONCE(slave->status) == SDW_SLAVE_ATTACHED;
++}
++
++static int wsa884x_pz13_disable(struct wsa884x_priv *wsa, bool stopping)
++{
++	struct regmap *map = wsa->regmap;
++	unsigned int num = READ_ONCE(wsa->slave->dev_num);
++	const unsigned int pa = WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK;
++	unsigned int value;
++	int ret;
++
++	lockdep_assert_held(&wsa->slave->sdw_dev_lock);
++	ret = wsa884x_pz13_identity(wsa);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_bypassed(map, WSA884X_PA_FSM_EN, &value);
++	if (wsa->expected_pa) {
++		/* A clear bit before the stop cannot confirm this stop. */
++		if (ret || !(value & pa) || (wsa->armed && value != wsa->expected_pa))
++			wsa->pa_fault = true;
++		if (wsa->armed && !ret)
++			value = wsa->expected_pa;
++	} else if (wsa->armed && !ret && (value & pa)) {
++		/* A previously acknowledged stop did not hold. Still try to mute. */
++		wsa->pa_fault = true;
++	}
++	if (!ret) {
++		value &= ~pa;
++		ret = regmap_write(map, WSA884X_PA_FSM_EN, value);
++		if (!ret)
++			ret = wsa884x_pz13_check(wsa, WSA884X_PA_FSM_EN, 0xff, value);
++		/* An old idle snapshot has gain off too early. Check between PA reads. */
++		if (!ret && stopping && wsa->armed && wsa->expected_pa)
++			ret = wsa884x_pz13_check(wsa, WSA884X_DRE_CTL_1,
++						 WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
++						 WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK);
++		if (!ret)
++			ret = wsa884x_pz13_check(wsa, WSA884X_PA_FSM_STA0, 0xff, 0);
++		/* Measured after Stop. Cold-start analog values remain unknown. */
++		if (!ret && stopping)
++			ret = wsa884x_pz13_check(wsa, WSA884X_PA_STATUS4, 0xff, 0x6f);
++		if (!ret && stopping)
++			ret = wsa884x_pz13_check(wsa, WSA884X_PA_STATUS5, 0xff, 0xc0);
++		if (ret && wsa884x_pz13_same(wsa->slave, num) && !wsa884x_pz13_identity(wsa))
++			regmap_write(map, WSA884X_PA_FSM_EN, value);
++	} else if (wsa->armed) {
++		/* Only the current power cycle has a known off image. */
++		regmap_write_bits(map, WSA884X_PA_FSM_EN,
++				  WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK, 0);
++	}
++
++	if (ret && wsa->expected_pa)
++		wsa->pa_fault = true;
++	if (wsa->pa_fault)
++		return ret ?: -EIO;
++	wsa->expected_pa = 0;
++
++	return ret;
++}
++
++static int wsa884x_sync(struct wsa884x_priv *wsa)
++{
++	int ret;
++
++	if (wsa->pz13) {
++		wsa->armed = false;
++		ret = wsa884x_pz13_disable(wsa, false);
++		if (ret)
++			return ret;
++	}
++
++	return regcache_sync(wsa->regmap);
++}
++
++enum wsa884x_pa_event {
++	WSA884X_ARM,
++	WSA884X_DISARM,
++	WSA884X_ENABLE,
++	WSA884X_MUTE,
++};
++
++static int wsa884x_pz13_gate(struct wsa884x_priv *wsa, enum wsa884x_pa_event event)
++{
++	struct sdw_slave *slave = wsa->slave;
++	struct regmap *map = wsa->regmap;
++	const unsigned int wd = WSA884X_PDM_WD_CTL_PDM_WD_EN_MASK;
++	const unsigned int gain = WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK;
++	const unsigned int pa = WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK;
++	unsigned int num, off;
++	int ret;
++
++	guard(mutex)(&slave->sdw_dev_lock);
++	num = READ_ONCE(slave->dev_num);
++	if (!slave->probed || !wsa->hw_init || !num || num > SDW_MAX_DEVICES ||
++	    READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++	    !pm_runtime_active(wsa->dev)) {
++		wsa->armed = false;
++		return -EAGAIN;
++	}
++
++	if (event != WSA884X_ENABLE) {
++		bool arm = event == WSA884X_ARM;
++		u8 expected = wsa->armed ? wsa->expected_pa : 0;
++
++		ret = wsa884x_pz13_disable(wsa, !arm);
++		if (!ret && !wsa884x_pz13_same(slave, num))
++			ret = -EAGAIN;
++		if (!ret && event == WSA884X_MUTE) {
++			ret = regmap_write_bits(map, WSA884X_DRE_CTL_1, gain, 0);
++			if (!ret && expected)
++				ret = wsa884x_pz13_check(wsa, WSA884X_DRE_CTL_1, gain, 0);
++			if (!ret && !wsa884x_pz13_same(slave, num))
++				ret = -EAGAIN;
++			if (!ret)
++				return 0;
++			if (expected && wsa884x_pz13_same(slave, num) &&
++			    !wsa884x_pz13_identity(wsa))
++				regmap_write(map, WSA884X_PA_FSM_EN, expected & ~pa);
++		}
++		if (ret) {
++			wsa->pa_fault = true;
++			wsa->armed = false;
++			return ret;
++		}
++
++		wsa->armed = false;
++		/* Stale replies can hide a lost mute. Never request watchdog off. */
++		if (arm)
++			ret = regmap_write_bits(map, WSA884X_PDM_WD_CTL, wd, wd);
++		if (!ret)
++			ret = wsa884x_pz13_check(wsa, WSA884X_PDM_WD_CTL, wd, wd);
++		if (!ret)
++			wsa->armed = arm;
++		return ret;
++	}
++
++	if (!wsa->armed || wsa->pa_fault)
++		return -EIO;
++
++	ret = wsa884x_pz13_identity(wsa);
++	if (!ret)
++		ret = regmap_read(map, WSA884X_PA_FSM_EN, &off);
++	if (!ret && (off & pa))
++		ret = -EIO;
++	if (!ret) {
++		ret = wsa884x_pz13_check(wsa, WSA884X_PA_FSM_EN, 0xff, off);
++		if (ret)
++			wsa->pa_fault = true;
++	}
++	if (!ret)
++		ret = regmap_write_bits(map, WSA884X_DRE_CTL_1, gain, gain);
++	if (!ret)
++		ret = wsa884x_pz13_check(wsa, WSA884X_DRE_CTL_1, gain, gain);
++	if (!ret)
++		ret = wsa884x_pz13_check(wsa, WSA884X_PDM_WD_CTL, wd, wd);
++	if (!ret)
++		ret = wsa884x_pz13_identity(wsa);
++	if (!ret && !wsa884x_pz13_same(slave, num))
++		ret = -EAGAIN;
++	/* Never let cache sync replay an enable after a disconnect. */
++	if (!ret) {
++		const struct reg_sequence start = { WSA884X_PA_FSM_EN, off | pa };
++
++		/* Even a timed-out write may have reached the chip. */
++		wsa->expected_pa = off | pa;
++		ret = regmap_multi_reg_write_bypassed(map, &start, 1);
++	}
++	if (!ret)
++		ret = wsa884x_pz13_check(wsa, WSA884X_PA_FSM_EN, 0xff, off | pa);
++	if (ret) {
++		if (wsa->expected_pa)
++			wsa->pa_fault = true;
++		if (!wsa884x_pz13_disable(wsa, false))
++			regmap_write_bits(map, WSA884X_DRE_CTL_1, gain, 0);
++		wsa->armed = false;
++	}
++
++	return ret;
++}
++
+ static int wsa884x_update_status(struct sdw_slave *slave,
+ 				 enum sdw_slave_status status)
+ {
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(&slave->dev);
+ 	int ret;
+ 
+ 	dev_info(&slave->dev, "audio-pm: slave status=%d hw_init=%d\n",
+ 		 status, wsa884x->hw_init);
+ 	if (status == SDW_SLAVE_UNATTACHED) {
+ 		wsa884x->hw_init = false;
++		wsa884x->armed = false;
+ 		regcache_cache_only(wsa884x->regmap, true);
+ 		regcache_mark_dirty(wsa884x->regmap);
+ 		return 0;
+ 	}
+ 
+ 	if (wsa884x->hw_init || status != SDW_SLAVE_ATTACHED)
+ 		return 0;
+ 
+ 	regcache_cache_only(wsa884x->regmap, false);
+-	ret = regcache_sync(wsa884x->regmap);
++	ret = wsa884x_sync(wsa884x);
+ 	dev_info(&slave->dev, "audio-pm: attach cache sync -> %d\n", ret);
+ 	if (ret < 0) {
+ 		regcache_cache_only(wsa884x->regmap, true);
+ 		regcache_mark_dirty(wsa884x->regmap);
+ 		dev_err(&slave->dev, "Cannot sync regmap cache\n");
+@@ -1708,20 +1923,29 @@
+ 	case SND_SOC_DAPM_POST_PMU:
+ 		scoped_guard(mutex, &wsa884x->sp_lock)
+ 			wsa884x->pa_on = true;
+ 
+ 		wsa884x_spkr_post_pmu(component, wsa884x);
++		if (wsa884x->pz13)
++			return wsa884x_pz13_gate(wsa884x, WSA884X_ARM);
+ 
+ 		snd_soc_component_write_field(component, WSA884X_PDM_WD_CTL,
+ 					      WSA884X_PDM_WD_CTL_PDM_WD_EN_MASK,
+ 					      0x1);
+ 
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		snd_soc_component_write_field(component, WSA884X_PDM_WD_CTL,
+-					      WSA884X_PDM_WD_CTL_PDM_WD_EN_MASK,
+-					      0x0);
++		if (wsa884x->pz13) {
++			int ret = wsa884x_pz13_gate(wsa884x, WSA884X_DISARM);
++
++			if (ret)
++				return ret;
++		} else {
++			snd_soc_component_write_field(component, WSA884X_PDM_WD_CTL,
++						      WSA884X_PDM_WD_CTL_PDM_WD_EN_MASK,
++						      0x0);
++		}
+ 
+ 		scoped_guard(mutex, &wsa884x->sp_lock)
+ 			wsa884x->pa_on = false;
+ 		break;
+ 	}
+@@ -1805,10 +2029,14 @@
+ }
+ 
+ static int wsa884x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ {
+ 	struct snd_soc_component *component = dai->component;
++	struct wsa884x_priv *wsa = dev_get_drvdata(dai->dev);
++
++	if (wsa->pz13)
++		return wsa884x_pz13_gate(wsa, mute ? WSA884X_MUTE : WSA884X_ENABLE);
+ 
+ 	if (mute) {
+ 		snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
+ 					      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
+ 					      0x0);
+@@ -1868,10 +2096,14 @@
+ 	unsigned int dmeas_msb = 0, dmeas_lsb = 0;
+ 	int d1, d2, dmeas;
+ 	unsigned int mask;
+ 	long val;
+ 	int ret;
++
++	/* Idle replies cannot authorize a protection bypass on this board. */
++	if (wsa884x->pz13)
++		return -ENODATA;
+ 
+ 	guard(mutex)(&wsa884x->sp_lock);
+ 
+ 	if (wsa884x->pa_on) {
+ 		/*
+@@ -2054,10 +2286,11 @@
+ 	wsa884x = devm_kzalloc(dev, sizeof(*wsa884x), GFP_KERNEL);
+ 	if (!wsa884x)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&wsa884x->sp_lock);
++	wsa884x->pz13 = of_machine_is_compatible("asus,proart-pz13");
+ 
+ 	for (i = 0; i < WSA884X_SUPPLIES_NUM; i++)
+ 		wsa884x->supplies[i].supply = wsa884x_supply_name[i];
+ 
+ 	ret = devm_regulator_bulk_get(dev, WSA884X_SUPPLIES_NUM,
+@@ -2165,11 +2398,11 @@
+ 	    num > SDW_MAX_DEVICES || READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED)
+ 		goto out;
+ 
+ 	dev_dbg(dev, "audio-pm: cache resume begin\n");
+ 	regcache_cache_only(regmap, false);
+-	ret = regcache_sync(regmap);
++	ret = wsa884x_sync(wsa884x);
+ 	/* The bus can change the address before the callback takes the lock. */
+ 	if (!ret && (READ_ONCE(slave->dev_num) != num ||
+ 		     READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED))
+ 		ret = -EAGAIN;
+ out:

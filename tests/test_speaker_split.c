@@ -211,6 +211,15 @@ static void check_estimator(void)
 	int16_t vi[16] = {0};
 	int32_t target;
 	bool valid;
+	// Synthetic VI record. One combined shift gives 995269 instead.
+	struct pilot_scale derived = s;
+	assert(pilot_limits(&derived, 3275, 14327, 22242, 1871));
+	assert(derived.min_v == 995268 && derived.min_i == 136177);
+	assert(!pilot_limits(&derived, 3275, 14327, 22242, 0));
+	assert(!estimate_coil(&m, bank, derived, vi, 0, &valid, &target));
+	m = (struct pilot_meter){0};
+	assert(!pilot_limits(&derived, 65536, 14327, 22242, 1871));
+	assert(!pilot_limits(&derived, 1, 1, 1, 1871));
 	assert(estimate_coil(&m, bank, s, vi, 0, &valid, &target) && !valid);
 	for (int j = 0; j < 16; j += 2) {
 		vi[j] = 4096;

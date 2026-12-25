@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+%YAML 1.1
+---
+version: 1
+configuration:
+  software_isp:
+    cameras:
+      "/base/soc@0/cci@ac15000/i2c-bus@0/camera@36":
+        sensor: ov13858
+        lens: dw9714
+        tuningFile: pz13-ov13858.yaml
+        shadowChromaThreshold: 0.020
+        focusPositions: [268, 312, 368, 424, 488]
+      "/base/soc@0/cci@ac16000/i2c-bus@1/camera@36":
+        sensor: ov5675
+        lens: none
+        smoothChroma: true
+        tuningFile: pz13-ov5675.yaml
+        shadowChromaThreshold: 0.014
+...

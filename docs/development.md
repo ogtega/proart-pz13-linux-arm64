@@ -86,8 +86,18 @@ builds. Use another workspace/volume for an independent clean build.
 
 Only continue if this exits successfully. A failed clone leaves a partial
 workspace to inspect; the instructions never delete it automatically.
-The aggregate already includes the numbered review patches under `patches/`.
-Applying those again is incorrect. The shallow tag avoids downloading the entire
+Use only the aggregate. It includes review patches through 41,
+[quieter speaker power transitions](build-validation.md#speaker-startup-and-console-logging)
+and [reference 74 for the speaker compander port](build-validation.md#speaker-compander-transport).
+It also includes [PZ13 speaker suspend preparation](build-validation.md#pz13-speaker-suspend-preparation).
+The machine driver asks idle speaker devices to suspend before system
+sleep. An application holding the PCM must still release it for this to work.
+Routine SoundWire clock-stop and WSA884x runtime messages use dynamic
+debug. Enabling them with a retained boot console can change timing.
+[References 42–73](../patches/README.md) cover SoundWire, amplifier
+and feedback experiments. They are for review only. Reference 50
+targets a separate AudioReach topology repository.
+The shallow tag avoids downloading the entire
 linux-next history; the commit comparison verifies the annotated tag's target.
 
 ## 3. Compile

@@ -1,0 +1,111 @@
+Subject: [RFC PATCH] ASoC: wsa884x: reject resume on a detached slave
+
+On PZ13 both codecs reported UNATTACHED before runtime resume, yet
+both regcache syncs returned success. Require an initialized attached
+slave and check the address again after sync. Keep failed attach and
+resume attempts cache-only. A bus change during a write is still possible.
+
+Review only, against the PZ13 aggregate. Excluded from the kernel series.
+Codec SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -1540,44 +1540,46 @@
+ static int wsa884x_update_status(struct sdw_slave *slave,
+ 				 enum sdw_slave_status status)
+ {
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(&slave->dev);
+ 	int ret;
+ 
+ 	dev_info(&slave->dev, "audio-pm: slave status=%d hw_init=%d\n",
+ 		 status, wsa884x->hw_init);
+ 	if (status == SDW_SLAVE_UNATTACHED) {
+ 		wsa884x->hw_init = false;
+ 		regcache_cache_only(wsa884x->regmap, true);
+ 		regcache_mark_dirty(wsa884x->regmap);
+ 		return 0;
+ 	}
+ 
+ 	if (wsa884x->hw_init || status != SDW_SLAVE_ATTACHED)
+ 		return 0;
+ 
+ 	regcache_cache_only(wsa884x->regmap, false);
+ 	ret = regcache_sync(wsa884x->regmap);
+ 	dev_info(&slave->dev, "audio-pm: attach cache sync -> %d\n", ret);
+ 	if (ret < 0) {
++		regcache_cache_only(wsa884x->regmap, true);
++		regcache_mark_dirty(wsa884x->regmap);
+ 		dev_err(&slave->dev, "Cannot sync regmap cache\n");
+ 		return ret;
+ 	}
+ 
+ 	wsa884x_init(wsa884x);
+ 
+ 	return 0;
+ }
+ 
+ static int wsa884x_port_prep(struct sdw_slave *slave,
+ 			     struct sdw_prepare_ch *prepare_ch,
+ 			     enum sdw_port_prep_ops state)
+ {
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(&slave->dev);
+ 
+ 	if (state == SDW_OPS_PORT_POST_PREP)
+ 		wsa884x->port_prepared[prepare_ch->num - 1] = true;
+ 	else
+ 		wsa884x->port_prepared[prepare_ch->num - 1] = false;
+ 
+ 	return 0;
+ }
+@@ -2145,26 +2147,43 @@
+ 
+ 	return 0;
+ }
+ 
+ static int wsa884x_runtime_resume(struct device *dev)
+ {
+-	struct regmap *regmap = dev_get_regmap(dev, NULL);
+-	int ret;
++	struct wsa884x_priv *wsa884x = dev_get_drvdata(dev);
++	struct sdw_slave *slave = wsa884x->slave;
++	struct regmap *regmap = wsa884x->regmap;
++	unsigned int num;
++	int ret = -EAGAIN;
++
++	/* Serialize with update_status without waiting on probe or removal. */
++	if (!mutex_trylock(&slave->sdw_dev_lock))
++		return -EAGAIN;
++
++	num = READ_ONCE(slave->dev_num);
++	if (!slave->probed || !wsa884x->hw_init || !num ||
++	    num > SDW_MAX_DEVICES || READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED)
++		goto out;
+ 
+ 	dev_dbg(dev, "audio-pm: cache resume begin\n");
+ 	regcache_cache_only(regmap, false);
+ 	ret = regcache_sync(regmap);
++	/* The bus can change the address before the callback takes the lock. */
++	if (!ret && (READ_ONCE(slave->dev_num) != num ||
++		     READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED))
++		ret = -EAGAIN;
++out:
+ 	if (ret) {
+ 		dev_err(dev, "audio-pm: resume cache sync failed: %d\n", ret);
+ 		regcache_cache_only(regmap, true);
+ 		regcache_mark_dirty(regmap);
+-		return ret;
+ 	}
+-
+-	return 0;
++	mutex_unlock(&slave->sdw_dev_lock);
++
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops wsa884x_pm_ops = {
+ 	RUNTIME_PM_OPS(wsa884x_runtime_suspend, wsa884x_runtime_resume, NULL)
+ };
+ 

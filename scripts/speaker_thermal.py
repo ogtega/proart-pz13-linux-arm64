@@ -269,15 +269,19 @@ def conditioned_q22(updates):
         yield temperature
 
 
-def gain_db_q23(updates, *, derivative_q12=700):
+def gain_db_q23(updates, *, derivative_q12=700, detector_words=False):
     """Replay one factory channel from reset, one update per millisecond.
 
     Each pair is smoothed power (Q23 W) and conditioned temperature (Q22 °C)
     for the same DSP tick. Take the lower of the two channel results for the
     linked request. This excludes sensor conditioning and audio rendering.
     ASUS sends 700 per channel via 0x08001314. Use 800 to reproduce the
-    isolated library without that parameter.
+    isolated library without that parameter. Set detector_words=True only
+    for the DSP's signed internal trace. It can dip below zero in silence.
     """
+    if type(detector_words) is not bool:
+        raise ValueError("expected a boolean detector_words flag")
+    minimum = -(1 << 31) if detector_words else 0
     if type(derivative_q12) is not int or not 0 <= derivative_q12 <= 32767:
         raise ValueError("expected a nonnegative signed 16-bit Q12 coefficient")
     derivative_scale = derivative_q12 * 64000
@@ -285,8 +289,8 @@ def gain_db_q23(updates, *, derivative_q12=700):
     state = previous = integral = 0
     floor = -(12 << 23)
     for power, temperature in updates:
-        if type(power) is not int or not 0 <= power < 1 << 31:
-            raise ValueError("expected nonnegative signed Q23 power")
+        if type(power) is not int or not minimum <= power < 1 << 31:
+            raise ValueError("invalid Q23 power for this input")
         if type(temperature) is not int or not -(30 << 22) <= temperature <= 200 << 22:
             raise ValueError("expected conditioned Q22 temperature")
 

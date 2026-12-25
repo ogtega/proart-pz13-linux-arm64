@@ -1,0 +1,193 @@
+Subject: [RFC PATCH] ASoC: wsa884x: reject incomplete hwmon samples
+
+A cached temperature of zero can be returned before the first good
+measurement. An idle read can accept plausible data after an I/O
+error, or program the ADC while PA enable is still asserted after
+an unsuccessful mute.
+
+Refuse the initial empty cache. Check the volatile state and read
+enable without the cache before changing the measurement controls.
+Read back temporary settings and restores without the cache.
+Retry a failed restore once with a forced masked write.
+Keep the first error through cleanup and update the cached value
+only on a successful conversion.
+
+PZ13 review only. The zero idle state is an observation on this board.
+The snapshots do not exclude concurrent unmute or stale replies.
+This is not a shutdown interlock and cannot ensure control restoration.
+Outside the kernel series.
+
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -1863,86 +1863,141 @@
++static int wsa884x_temp_update(struct wsa884x_priv *wsa, unsigned int reg,
++			       unsigned int mask, unsigned int val)
++{
++	unsigned int live;
++	int ret;
++
++	ret = regmap_update_bits(wsa->regmap, reg, mask, val);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_bypassed(wsa->regmap, reg, &live);
++	if (ret)
++		return ret;
++
++	return (live & mask) == val ? 0 : -EIO;
++}
++
++static int wsa884x_temp_restore(struct wsa884x_priv *wsa, unsigned int reg,
++				unsigned int mask, unsigned int val)
++{
++	int ret = wsa884x_temp_update(wsa, reg, mask, val);
++
++	/* The first attempt may have updated the cache alone. */
++	if (ret && regmap_write_bits(wsa->regmap, reg, mask, val))
++		dev_err_ratelimited(wsa->dev, "Temperature restore failed at %#x\n", reg);
++
++	return ret;
++}
++
+ static int wsa884x_get_temp(struct wsa884x_priv *wsa884x, long *temp)
+ {
+ 	unsigned int d1_msb = 0, d1_lsb = 0, d2_msb = 0, d2_lsb = 0;
+ 	unsigned int dmeas_msb = 0, dmeas_lsb = 0;
+ 	int d1, d2, dmeas;
+-	unsigned int mask;
++	unsigned int mask, state;
+ 	long val;
+-	int ret;
++	int ret, err;
+ 
+ 	guard(mutex)(&wsa884x->sp_lock);
+ 
+ 	if (wsa884x->pa_on) {
+ 		/*
+ 		 * Reading temperature is possible only when Power Amplifier is
+-		 * off. Report last cached data.
++		 * off. The cache only holds samples above the low threshold.
+ 		 */
++		if (!wsa884x->temperature)
++			return -ENODATA;
++
+ 		*temp = wsa884x->temperature * 1000;
+ 		return 0;
+ 	}
+ 
+ 	ret = pm_runtime_resume_and_get(wsa884x->dev);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* DAPM power-down alone does not confirm that mute reached the PA. */
++	ret = regmap_read(wsa884x->regmap, WSA884X_PA_FSM_STA0, &state);
++	if (ret)
++		goto out;
++	if (state) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	ret = regmap_read_bypassed(wsa884x->regmap, WSA884X_PA_FSM_EN, &state);
++	if (ret)
++		goto out;
++	if (state & WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	mask = WSA884X_PA_FSM_BYP0_DC_CAL_EN_MASK |
+ 	       WSA884X_PA_FSM_BYP0_CLK_WD_EN_MASK |
+ 	       WSA884X_PA_FSM_BYP0_BG_EN_MASK |
+ 	       WSA884X_PA_FSM_BYP0_D_UNMUTE_MASK |
+ 	       WSA884X_PA_FSM_BYP0_SPKR_PROT_EN_MASK |
+ 	       WSA884X_PA_FSM_BYP0_TSADC_EN_MASK;
+-	/*
+-	 * Here and further do not care about read or update failures.
+-	 * For example, before turning on Power Amplifier for the first
+-	 * time, reading WSA884X_TEMP_DIN_MSB will always return 0.
+-	 * Instead, check if returned value is within reasonable
+-	 * thresholds.
+-	 */
+-	regmap_update_bits(wsa884x->regmap, WSA884X_PA_FSM_BYP0, mask, mask);
+ 
+-	regmap_update_bits(wsa884x->regmap, WSA884X_TADC_VALUE_CTL,
+-			   WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
+-			   FIELD_PREP(WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x0));
++	ret = wsa884x_temp_update(wsa884x, WSA884X_PA_FSM_BYP0, mask, mask);
++	if (ret)
++		goto restore_bypass;
+ 
+-	regmap_read(wsa884x->regmap, WSA884X_TEMP_DIN_MSB, &dmeas_msb);
+-	regmap_read(wsa884x->regmap, WSA884X_TEMP_DIN_LSB, &dmeas_lsb);
++	ret = wsa884x_temp_update(wsa884x, WSA884X_TADC_VALUE_CTL,
++				 WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0);
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_TEMP_DIN_MSB, &dmeas_msb);
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_TEMP_DIN_LSB, &dmeas_lsb);
+ 
+-	regmap_update_bits(wsa884x->regmap, WSA884X_TADC_VALUE_CTL,
+-			   WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
+-			   FIELD_PREP(WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x1));
++	err = wsa884x_temp_restore(wsa884x, WSA884X_TADC_VALUE_CTL,
++				   WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
++				   WSA884X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK);
++	if (!ret)
++		ret = err;
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_OTP_REG_1, &d1_msb);
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_OTP_REG_2, &d1_lsb);
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_OTP_REG_3, &d2_msb);
++	if (!ret)
++		ret = regmap_read(wsa884x->regmap, WSA884X_OTP_REG_4, &d2_lsb);
+ 
+-	regmap_read(wsa884x->regmap, WSA884X_OTP_REG_1, &d1_msb);
+-	regmap_read(wsa884x->regmap, WSA884X_OTP_REG_2, &d1_lsb);
+-	regmap_read(wsa884x->regmap, WSA884X_OTP_REG_3, &d2_msb);
+-	regmap_read(wsa884x->regmap, WSA884X_OTP_REG_4, &d2_lsb);
+-
+-	regmap_update_bits(wsa884x->regmap, WSA884X_PA_FSM_BYP0, mask, 0x0);
++restore_bypass:
++	err = wsa884x_temp_restore(wsa884x, WSA884X_PA_FSM_BYP0, mask, 0);
++	if (!ret)
++		ret = err;
++	if (ret)
++		goto out;
+ 
+ 	dmeas = (((dmeas_msb & 0xff) << 0x8) | (dmeas_lsb & 0xff)) >> 0x6;
+ 	d1 = (((d1_msb & 0xff) << 0x8) | (d1_lsb & 0xff)) >> 0x6;
+ 	d2 = (((d2_msb & 0xff) << 0x8) | (d2_lsb & 0xff)) >> 0x6;
+ 
+ 	if (d1 == d2) {
+ 		/* Incorrect data in OTP? */
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+ 
+ 	val = WSA884X_T1_TEMP + (((dmeas - d1) * (WSA884X_T2_TEMP - WSA884X_T1_TEMP))/(d2 - d1));
+ 
+ 	dev_dbg(wsa884x->dev, "Measured temp %ld (dmeas=%d, d1=%d, d2=%d)\n",
+ 		val, dmeas, d1, d2);
+ 
+ 	if ((val > WSA884X_LOW_TEMP_THRESHOLD) &&
+ 	    (val < WSA884X_HIGH_TEMP_THRESHOLD)) {
+ 		wsa884x->temperature = val;
+ 		*temp = val * 1000;
+ 		ret = 0;
+ 	} else {
+ 		ret = -EAGAIN;
+ 	}
+ 
+ out:
+ 	pm_runtime_put_autosuspend(wsa884x->dev);
+ 
+ 	return ret;
+ }

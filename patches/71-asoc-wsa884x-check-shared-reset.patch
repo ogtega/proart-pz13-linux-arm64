@@ -1,0 +1,132 @@
+Subject: [RFC PATCH] ASoC: wsa884x: check PZ13 shared reset transitions
+
+Review only with the PZ13 tree from 70. Serialize both probes and
+teardown through readback and rollback. Reject new starts after a
+failed cleanup. Assumes a static tree and the single reset-gpio
+provider on d419d682257d. Revisit the compensating assert if the
+reset core starts undoing failed votes itself.
+
+Readback cannot prove electrical shutdown. Do not deploy.
+Codec source SPDX-License-Identifier: GPL-2.0-only
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -13,6 +13,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -1997,22 +1998,87 @@
+ 	.info	= wsa884x_hwmon_info,
+ };
+ 
++/* One shared reset line for the two PZ13 codecs. */
++static DEFINE_MUTEX(pz13_reset_lock);
++static struct reset_control *pz13_reset;
++static unsigned int pz13_users;
++static bool pz13_reset_fault;
++
++static bool wsa884x_pz13_shared(struct wsa884x_priv *wsa884x)
++{
++	return wsa884x->sd_reset && of_machine_is_compatible("asus,proart-pz13") &&
++	       of_property_present(wsa884x->dev->of_node, "reset-gpios") &&
++	       !of_property_present(wsa884x->dev->of_node, "resets");
++}
++
++static int wsa884x_pz13_check(struct reset_control *rst)
++{
++	int ret = reset_control_status(rst);
++
++	if (ret < 0)
++		return ret;
++	return ret == !pz13_users ? 0 : -EIO;
++}
++
++static void wsa884x_pz13_put(struct wsa884x_priv *wsa884x)
++{
++	int ret;
++
++	lockdep_assert_held(&pz13_reset_lock);
++	ret = reset_control_assert(pz13_reset);
++	if (!--pz13_users)
++		pz13_reset = NULL;
++	if (!ret)
++		ret = wsa884x_pz13_check(wsa884x->sd_reset);
++	if (ret) {
++		pz13_reset_fault = true;
++		dev_err(wsa884x->dev, "Shared speaker reset uncertain: %d\n", ret);
++	}
++}
++
+ static void wsa884x_reset_powerdown(void *data)
+ {
+ 	struct wsa884x_priv *wsa884x = data;
+ 
+-	if (wsa884x->sd_reset)
++	if (wsa884x_pz13_shared(wsa884x)) {
++		guard(mutex)(&pz13_reset_lock);
++		wsa884x_pz13_put(wsa884x);
++	} else if (wsa884x->sd_reset) {
+ 		reset_control_assert(wsa884x->sd_reset);
+-	else
++	} else {
+ 		gpiod_direction_output(wsa884x->sd_n, 1);
+-}
+-
+-static void wsa884x_reset_deassert(struct wsa884x_priv *wsa884x)
+-{
+-	if (wsa884x->sd_reset)
+-		reset_control_deassert(wsa884x->sd_reset);
+-	else
+-		gpiod_direction_output(wsa884x->sd_n, 0);
++	}
++}
++
++static int wsa884x_reset_deassert(struct wsa884x_priv *wsa884x)
++{
++	struct reset_control *rst = wsa884x->sd_reset;
++	int ret;
++
++	if (!wsa884x_pz13_shared(wsa884x)) {
++		if (rst)
++			reset_control_deassert(rst);
++		else
++			gpiod_direction_output(wsa884x->sd_n, 0);
++		return 0;
++	}
++
++	guard(mutex)(&pz13_reset_lock);
++	if (pz13_reset_fault || (pz13_reset && pz13_reset != rst) || pz13_users >= 2)
++		return -EIO;
++	ret = wsa884x_pz13_check(rst);
++	if (ret)
++		return ret;
++
++	pz13_reset = rst;
++	pz13_users++;
++	ret = reset_control_deassert(rst);
++	if (!ret)
++		ret = wsa884x_pz13_check(rst);
++	/* This kernel retains the shared vote even on a GPIO write error. */
++	if (ret)
++		wsa884x_pz13_put(wsa884x);
++	return ret;
+ }
+ 
+ static void wsa884x_regulator_disable(void *data)
+@@ -2098,7 +2164,10 @@
+ 	pdev->prop.sink_dpn_prop = wsa884x_sink_dpn_prop;
+ 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY;
+ 
+-	wsa884x_reset_deassert(wsa884x);
++	ret = wsa884x_reset_deassert(wsa884x);
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to release speaker reset\n");
++
+ 	ret = devm_add_action_or_reset(dev, wsa884x_reset_powerdown, wsa884x);
+ 	if (ret)
+ 		return ret;

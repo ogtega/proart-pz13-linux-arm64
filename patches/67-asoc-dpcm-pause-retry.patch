@@ -1,0 +1,64 @@
+Subject: [RFC PATCH] ASoC: dpcm: keep pause reference on failed PAUSE_RELEASE
+
+If the first user to resume a paused backend gets a trigger error,
+the start count is rolled back but the pause count has already been
+decremented. A second attempt can make it negative. STOP can then
+take the PAUSE_PUSH path instead of stopping the backend.
+
+Consume the pause reference only after the trigger succeeds. Keep
+consuming it when another user already started the backend. This
+covers one backend at a time. No rollback across multiple links.
+
+Review only, outside the series.
+SPDX-License-Identifier: GPL-2.0+
+Copyright 2005 Wolfson Microelectronics PLC.
+Copyright 2005 Openedhand Ltd.
+Copyright (C) 2010 Slimlogic Ltd.
+Copyright (C) 2010 Texas Instruments Inc.
+---
+diff --git a/sound/soc/soc-pcm.c b/sound/soc/soc-pcm.c
+--- a/sound/soc/soc-pcm.c
++++ b/sound/soc/soc-pcm.c
+@@ -2282,30 +2282,30 @@
+ 			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
+ 			break;
+ 		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 			if (!be->dpcm[stream].be_start &&
+ 			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_START) &&
+ 			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED))
+ 				goto next;
+ 
++			be->dpcm[stream].be_start++;
++			if (be->dpcm[stream].be_start == 1) {
++				ret = soc_pcm_trigger(be_substream, cmd);
++				if (ret) {
++					be->dpcm[stream].be_start--;
++					goto next;
++				}
++
++				be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
++			}
++
++			/* A rejected release must leave the pause reference for STOP. */
+ 			fe->dpcm[stream].fe_pause = false;
+ 			be->dpcm[stream].be_pause--;
+-
+-			be->dpcm[stream].be_start++;
+-			if (be->dpcm[stream].be_start != 1)
+-				goto next;
+-
+-			ret = soc_pcm_trigger(be_substream, cmd);
+-			if (ret) {
+-				be->dpcm[stream].be_start--;
+-				goto next;
+-			}
+-
+-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
+ 			break;
+ 		case SNDRV_PCM_TRIGGER_STOP:
+ 			if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_START) &&
+ 			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED))
+ 				goto next;
+ 
+ 			if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_START)
+ 				be->dpcm[stream].be_start--;

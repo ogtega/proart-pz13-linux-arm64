@@ -1,0 +1,336 @@
+Subject: [RFC PATCH] soundwire: qcom: recheck PZ13 presence and reject changed slot owners
+
+A second status change before IRQ clear can leave both amplifiers
+detached in software. Keep the sampled disconnect and recheck once
+after draining pending interrupts. Withhold devices which disappeared
+during enumeration. Do not report a slot under a different identity.
+The core finds devices by number and an absent device can retain its
+old number. A new transfer can also have captured that number already.
+
+PZ13 MMIO diagnostic only. This may leave audio unavailable after
+renumbering. It cannot stop a transaction already in progress or
+detect a whole disconnect between reads. Interrupt clear precedence
+is unverified. Alternative to 61, excluded from the kernel series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -652,23 +652,29 @@ static int qcom_swrm_get_alert_slave_dev_num(struct qcom_swrm_ctrl *ctrl)
+ 	return -EINVAL;
+ }
+ 
+-static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
++static void qcom_swrm_store_status(struct qcom_swrm_ctrl *ctrl, u32 val)
+ {
+-	u32 val;
+ 	int i;
+ 
+-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
+ 	ctrl->slave_status = val;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+ 		u32 s;
+ 
+ 		s = (val >> (i * 2));
+ 		s &= SWRM_MCP_SLV_STATUS_MASK;
+ 		ctrl->status[i] = s;
+ 	}
+ }
+ 
++static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 val;
++
++	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
++	qcom_swrm_store_status(ctrl, val);
++}
++
+ static void qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
+ 					struct sdw_slave *slave, int devnum)
+ {
+@@ -692,56 +698,74 @@ static void qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
+ 	}
+ }
+ 
+-static int qcom_swrm_enumerate(struct sdw_bus *bus)
++static int qcom_swrm_enumerate(struct sdw_bus *bus, bool fixed)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	struct sdw_slave *slave, *_s;
+ 	struct sdw_slave_id id;
+ 	u32 val1, val2;
+ 	bool found;
+ 	u64 addr;
+ 	int i;
+ 	char *buf1 = (char *)&val1, *buf2 = (char *)&val2;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+ 		/* do not continue if the status is Not Present  */
+ 		if (!ctrl->status[i])
+ 			continue;
+ 
+ 		/*SCP_Devid5 - Devid 4*/
+ 		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_1(i), &val1);
+ 
+ 		/*SCP_Devid3 - DevId 2 Devid 1 Devid 0*/
+ 		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_2(i), &val2);
+ 
+-		if (!val1 && !val2)
++		if (!val1 && !val2) {
++			if (fixed)
++				goto reject;
+ 			break;
++		}
+ 
+ 		addr = buf2[1] | (buf2[0] << 8) | (buf1[3] << 16) |
+ 			((u64)buf1[2] << 24) | ((u64)buf1[1] << 32) |
+ 			((u64)buf1[0] << 40);
+ 
+ 		sdw_extract_slave_id(bus, addr, &id);
+ 		found = false;
+ 		ctrl->clock_stop_not_supported = false;
+ 		/* Now compare with entries */
+ 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
+ 			if (sdw_compare_devid(slave, id) == 0) {
++				/*
++				 * Never move a known codec or take a different
++				 * codec's slot while messages may still use it.
++				 */
++				if (fixed && slave->dev_num != i &&
++				    (slave->dev_num || test_bit(i, bus->assigned)))
++					goto reject;
+ 				qcom_swrm_set_slave_dev_num(bus, slave, i);
+ 				if (slave->prop.clk_stop_mode1)
+ 					ctrl->clock_stop_not_supported = true;
+ 
+ 				found = true;
+ 				break;
+ 			}
+ 		}
+ 
+ 		if (!found) {
++			if (fixed)
++				goto reject;
+ 			qcom_swrm_set_slave_dev_num(bus, NULL, i);
+ 			sdw_slave_add(bus, &id, NULL);
+ 		}
++		continue;
++
++reject:
++		/* Preserve the raw word for IRQ coalescing, withhold the slot. */
++		ctrl->status[i] = SDW_SLAVE_UNATTACHED;
++		dev_err_ratelimited(ctrl->dev, "Unverified PZ13 SoundWire device at %d\n", i);
+ 	}
+ 
+ 	complete(&ctrl->enumeration);
+ 	return 0;
+ }
+@@ -771,146 +795,196 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void qcom_swrm_check_status(struct qcom_swrm_ctrl *ctrl, bool fixed, bool recheck)
++{
++	u32 val, live;
++	int i;
++
++	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val) != SDW_CMD_OK ||
++	    val == ctrl->slave_status)
++		return;
++
++	/* Only recover ordinary presence changes. Leave alerts to their IRQ. */
++	if (recheck) {
++		for (i = 1; i <= SDW_MAX_DEVICES; i++)
++			if ((val | ctrl->slave_status) & BIT(2 * i + 1))
++				return;
++		if (!((val ^ ctrl->slave_status) & GENMASK(2 * SDW_MAX_DEVICES + 1, 2)))
++			return;
++	}
++
++	/* Keep the sampled disconnect on the fixed speaker bus. */
++	if (fixed)
++		qcom_swrm_store_status(ctrl, val);
++	else
++		qcom_swrm_get_device_status(ctrl);
++
++	qcom_swrm_enumerate(&ctrl->bus, fixed);
++
++	/*
++	 * Drop vanished devices before the core starts initializing them.
++	 * A new arrival still needs its ID read on the next pass.
++	 */
++	if (fixed) {
++		ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &live);
++		for (i = 1; i <= SDW_MAX_DEVICES; i++) {
++			if (ctrl->status[i] != SDW_SLAVE_ATTACHED ||
++			    ((live >> (2 * i)) & SWRM_MCP_SLV_STATUS_MASK))
++				continue;
++			ctrl->status[i] = SDW_SLAVE_UNATTACHED;
++			ctrl->slave_status &= ~BIT(2 * i);
++		}
++	}
++
++	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++}
++
+ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_id;
+-	u32 value, intr_sts, intr_sts_masked, slave_status;
++	u32 value, intr_sts, intr_sts_masked;
++	bool rescan = false;
+ 	u32 i;
+ 	int devnum;
+ 	int ret = IRQ_HANDLED;
+ 	clk_prepare_enable(ctrl->hclk);
+ 
+ 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+ 		       &intr_sts);
+ 	intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 
+ 	do {
+ 		for (i = 0; i < SWRM_INTERRUPT_MAX; i++) {
+ 			value = intr_sts_masked & BIT(i);
+ 			if (!value)
+ 				continue;
+ 
+ 			switch (value) {
+ 			case SWRM_INTERRUPT_STATUS_SLAVE_PEND_IRQ:
+ 				devnum = qcom_swrm_get_alert_slave_dev_num(ctrl);
+ 				if (devnum < 0) {
+ 					dev_err_ratelimited(ctrl->dev,
+ 					    "no slave alert found.spurious interrupt\n");
+ 				} else {
+ 					sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+ 				}
+ 
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED:
+ 			case SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS:
+ 				dev_dbg_ratelimited(ctrl->dev, "SWR new slave attached\n");
+-				ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &slave_status);
+-				if (ctrl->slave_status == slave_status) {
+-					dev_dbg(ctrl->dev, "Slave status not changed %x\n",
+-						slave_status);
+-				} else {
+-					qcom_swrm_get_device_status(ctrl);
+-					qcom_swrm_enumerate(&ctrl->bus);
+-					sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+-				}
++				rescan = ctrl->reg_read == qcom_swrm_cpu_reg_read &&
++					 of_machine_is_compatible("asus,proart-pz13");
++				qcom_swrm_check_status(ctrl, rescan, false);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET:
+ 				dev_err_ratelimited(ctrl->dev,
+ 						"%s: SWR bus clsh detected\n",
+ 						__func__);
+ 				ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+ 				ctrl->reg_write(ctrl,
+ 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+ 						ctrl->intr_mask);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_RD_FIFO_OVERFLOW:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+ 				dev_err_ratelimited(ctrl->dev,
+ 					"%s: SWR read FIFO overflow fifo status 0x%x\n",
+ 					__func__, value);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_RD_FIFO_UNDERFLOW:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+ 				dev_err_ratelimited(ctrl->dev,
+ 					"%s: SWR read FIFO underflow fifo status 0x%x\n",
+ 					__func__, value);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_WR_CMD_FIFO_OVERFLOW:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+ 				dev_err(ctrl->dev,
+ 					"%s: SWR write FIFO overflow fifo status %x\n",
+ 					__func__, value);
+ 				ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD, 0x1);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_CMD_ERROR:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+ 				dev_err_ratelimited(ctrl->dev,
+ 					"%s: SWR CMD error, fifo status 0x%x, flushing fifo\n",
+ 					__func__, value);
+ 				ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD, 0x1);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_DOUT_PORT_COLLISION:
+ 				dev_err_ratelimited(ctrl->dev,
+ 						"%s: SWR Port collision detected\n",
+ 						__func__);
+ 				ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_DOUT_PORT_COLLISION;
+ 				ctrl->reg_write(ctrl,
+ 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+ 						ctrl->intr_mask);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH:
+ 				dev_err_ratelimited(ctrl->dev,
+ 					"%s: SWR read enable valid mismatch\n",
+ 					__func__);
+ 				ctrl->intr_mask &=
+ 					~SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH;
+ 				ctrl->reg_write(ctrl,
+ 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+ 						ctrl->intr_mask);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED:
+ 				complete(&ctrl->broadcast);
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_BUS_RESET_FINISHED_V2:
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_CLK_STOP_FINISHED_V2:
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_EXT_CLK_STOP_WAKEUP:
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED:
+ 				ctrl->reg_read(ctrl,
+ 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
+ 					       &value);
+ 				dev_err(ctrl->dev,
+ 					"%s: SWR CMD ignored, fifo status %x\n",
+ 					__func__, value);
+ 
+ 				/* Wait 3.5ms to clear */
+ 				usleep_range(3500, 3505);
+ 				break;
+ 			default:
+ 				dev_err_ratelimited(ctrl->dev,
+ 						"%s: SWR unknown interrupt value: %d\n",
+ 						__func__, value);
+ 				ret = IRQ_NONE;
+ 				break;
+ 			}
+ 		}
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+ 				intr_sts);
+ 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+ 			       &intr_sts);
++
++		/*
++		 * A second transition on the same bit may have been cleared
++		 * with the first. Recheck once, without another acknowledge.
++		 */
++		if (rescan && !(intr_sts & ctrl->intr_mask)) {
++			rescan = false;
++			qcom_swrm_check_status(ctrl, true, true);
++			ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
++				       &intr_sts);
++		}
+ 		intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 	} while (intr_sts_masked);
+ 
+ 	clk_disable_unprepare(ctrl->hclk);
+ 	return ret;
+ }

@@ -121,7 +121,7 @@ SimpleEventHook {
     cycles[serial] = c
     local sent, suspending, starting = false, false, false
     local deadline = GLib.get_monotonic_time () + 400000
-    Core.timeout_add (5, function ()
+    local function poll ()
       -- The sink can idle before both sensor readers finish closing.
       local armed = token ("pz13.armed")
       -- A fault during the previous close can strand unlinked players here.
@@ -203,6 +203,9 @@ SimpleEventHook {
         return false
       end)
       return false
-    end)
+    end
+    -- A suspended sink can request its reader in this event. Keep Suspend
+    -- and all retries on the timer when a previous graph is still closing.
+    if sink.state ~= "suspended" or poll () then Core.timeout_add (5, poll) end
   end
 }:register ()

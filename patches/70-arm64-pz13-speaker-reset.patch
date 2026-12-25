@@ -1,0 +1,45 @@
+Subject: [RFC PATCH] arm64: dts: qcom: PZ13: describe both speaker reset consumers
+
+Review only, outside the series. Apply to a separate copy of the
+public board source in the pinned Linux tree. Set RESET_GPIO=y and
+GPIO_SHARED_PROXY=y. The previous two-consumer boot deferred. The
+proxy is necessary for shared lookup on this kernel in the VM.
+
+A single owner can reset the other speaker on teardown. Use the
+standard shared reset reference for both WSA884x devices. The shared
+wiring is inferred. Validate it and the clock and failure paths before
+deployment. Shared release semantics cannot force an emergency stop.
+
+Board source SPDX-License-Identifier: BSD-3-Clause
+---
+diff --git a/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts b/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
+--- a/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
++++ b/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
+@@ -1606,15 +1606,10 @@
+ 		 * TLMM gpio204 is the eGPIO alias of LPASS LPI gpio12 (egpio base 192: AUCD wake pin 448 -> gpio193
+ 		 * = LPI 1; live /sys/kernel/debug/gpio showed "gpio204 : egpio" before Linux touched it), i.e. the same
+ 		 * <&lpass_tlmm 12> SD_N as x1p42100-microsoft-sp12in.dts:950 / x1-asus-zenbook-a14.dtsi:1232.
+-		 * Boot #20 with <&tlmm 204> muxed as TLMM gpio: both amps enumerated but "Failed to get reset".
+-		 * Boot #21 (RESET_GPIO=y, <&lpass_tlmm 12> as reset-gpios): the reset core's ad-hoc "reset.gpio.0"
+-		 * auxiliary device defers forever ("reset_gpio: Could not get reset gpios": its swnode GPIO
+-		 * reference does not resolve the 6e80000.pinctrl gpiochip) -> linux-next 20261014 regression.
+-		 * Workaround: the legacy powerdown-gpios path (wsa884x.c wsa884x_get_reset fallback), which the
+-		 * reset framework does not intercept. The driver requests it exclusively, so only this amp holds
+-		 * the shared SD_N line; the right amp has no GPIO and relies on this one releasing it.
++		 * Shared by both amps on related designs. Verify on this board.
++		 * Build GPIO_SHARED_PROXY in alongside RESET_GPIO.
+ 		 */
+-		powerdown-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
++		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "SpkrLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>; /* ACDResources.bin@0x230 LDO15_B 1800000 uV */
+@@ -1626,7 +1621,7 @@
+ 	right_spkr: speaker@0,1 {
+ 		compatible = "sdw20217020400"; /* ASSUMED: x1p42100-microsoft-sp12in.dts:960 */
+ 		reg = <0 1>; /* ASSUMED: x1p42100-microsoft-sp12in.dts:961 */
+-		/* shared SD_N (sp12in.dts:950/962 share one): held by speaker@0,0 via powerdown-gpios, see above */
++		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "SpkrRight";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>; /* ACDResources.bin@0x464 LDO15_B 1800000 uV */

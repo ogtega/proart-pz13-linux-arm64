@@ -1,0 +1,47 @@
+Subject: [RFC PATCH] soundwire: qcom: compare cached and live status after IRQ clear
+
+Diagnostic only. On the MMIO path, sample slave status after clearing
+an enumeration, attachment or clash interrupt. Log the pending bits
+from the existing re-read. Do not touch the reply FIFO, change the
+cache or trigger enumeration. The samples are not atomic.
+
+Review only. Excluded from the kernel series.
+SPDX-License-Identifier: GPL-2.0
+Original driver Copyright (c) 2019, Linaro Limited
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -785,6 +785,9 @@
+ 	intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 
+ 	do {
++		u32 cached = 0, live = 0;
++		bool observe;
++
+ 		for (i = 0; i < SWRM_INTERRUPT_MAX; i++) {
+ 			value = intr_sts_masked & BIT(i);
+ 			if (!value)
+@@ -904,10 +907,22 @@
+ 				break;
+ 			}
+ 		}
++		observe = ctrl->reg_read == qcom_swrm_cpu_reg_read &&
++			  (intr_sts_masked & (SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED |
++					      SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS |
++					      SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET));
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+ 				intr_sts);
++		if (observe) {
++			cached = READ_ONCE(ctrl->slave_status);
++			ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &live);
++		}
+ 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+ 			       &intr_sts);
++		if (observe)
++			dev_info_ratelimited(ctrl->dev,
++					     "SWR irq=%x cached=%x live=%x pending=%x\n",
++					     intr_sts_masked, cached, live, intr_sts);
+ 		intr_sts_masked = intr_sts & ctrl->intr_mask;
+ 	} while (intr_sts_masked);
+ 

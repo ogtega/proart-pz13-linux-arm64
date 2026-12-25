@@ -1,0 +1,308 @@
+Subject: [RFC PATCH] ASoC: PZ13: link both supply feeds to WSA DMA TX2
+
+Diagnostic increment to reviews 51-53 on the public tree. Bind the
+capture DAIs without changing either zero-cell amplifier binding.
+Require both sources, the PCM master and the primary WSA macro.
+Use the fixed pair and the macro clock without touching the VI path.
+
+Needs a matching DSP graph and hardware validation. No limiter,
+speaker gain or calibration changes. Excluded from the series.
+
+Machine driver SPDX-License-Identifier: GPL-2.0
+Copyright (c) 2023, Linaro Limited
+Macro SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+Device tree SPDX-License-Identifier: BSD-3-Clause
+
+diff --git a/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts b/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
+--- a/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
++++ b/arch/arm64/boot/dts/qcom/x1p42100-asus-proart-pz13.dts
+@@ -1571,8 +1571,26 @@
+ 			platform {
+ 				sound-dai = <&q6apm>;
+ 			};
+ 		};
++
++		/* PZ13 codec rows 13/14 share port 13. Register both sources first. */
++		wsa-cps-dai-link {
++			link-name = "WSA CPS Capture";
++
++			codec {
++				sound-dai = <&left_spkr>, <&right_spkr>,
++					    <&swr0 12>, <&lpass_wsamacro 4>;
++			};
++
++			cpu {
++				sound-dai = <&q6apmbedai WSA_CODEC_DMA_TX_2>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
+ 	};
+ };
+ 
+ &lpass_tlmm {
+diff --git a/sound/soc/codecs/lpass-wsa-macro.c b/sound/soc/codecs/lpass-wsa-macro.c
+--- a/sound/soc/codecs/lpass-wsa-macro.c
++++ b/sound/soc/codecs/lpass-wsa-macro.c
+@@ -373,8 +373,9 @@
+ 	WSA_MACRO_AIF1_PB,
+ 	WSA_MACRO_AIF_MIX1_PB,
+ 	WSA_MACRO_AIF_VI,
+ 	WSA_MACRO_AIF_ECHO,
++	WSA_MACRO_AIF_CPS,
+ 	WSA_MACRO_MAX_DAIS,
+ };
+ 
+ /**
+@@ -1315,8 +1316,12 @@
+ 	struct wsa_macro *wsa = snd_soc_component_get_drvdata(component);
+ 	u16 val, mask = 0, cnt = 0, temp;
+ 
+ 	switch (dai->id) {
++	case WSA_MACRO_AIF_CPS:
++		*tx_slot = BIT(0) | BIT(1);
++		*tx_num = 2;
++		break;
+ 	case WSA_MACRO_AIF_VI:
+ 		*tx_slot = wsa->active_ch_mask[dai->id];
+ 		*tx_num = wsa->active_ch_cnt[dai->id];
+ 		break;
+@@ -1414,8 +1419,22 @@
+ 			.channels_max = 2,
+ 		},
+ 		.ops = &wsa_macro_dai_ops,
+ 	},
++	{
++		.name = "wsa_macro_cpsfeedback",
++		.id = WSA_MACRO_AIF_CPS,
++		.capture = {
++			.stream_name = "WSA_AIF_CPS Capture",
++			.rates = SNDRV_PCM_RATE_24000,
++			.formats = SNDRV_PCM_FMTBIT_S32_LE,
++			.rate_min = 24000,
++			.rate_max = 24000,
++			.channels_min = 2,
++			.channels_max = 2,
++		},
++		.ops = &wsa_macro_dai_ops,
++	},
+ };
+ 
+ static void wsa_macro_mclk_enable(struct wsa_macro *wsa, bool mclk_enable)
+ {
+@@ -2566,14 +2585,31 @@
+ 
+ 	return 0;
+ }
+ 
++static bool wsa_macro_has_cps(struct device *dev)
++{
++	return of_machine_is_compatible("asus,proart-pz13") &&
++	       of_property_match_string(dev->of_node, "sound-name-prefix", "WSA") == 0;
++}
++
++static const struct snd_soc_dapm_widget wsa_cps_widgets[] = {
++	SND_SOC_DAPM_INPUT("CPSINPUT_WSA"),
++	SND_SOC_DAPM_AIF_OUT("WSA AIF_CPS", "WSA_AIF_CPS Capture", 0, SND_SOC_NOPM, 0, 0),
++};
++
++static const struct snd_soc_dapm_route wsa_cps_routes[] = {
++	{ "WSA AIF_CPS", NULL, "CPSINPUT_WSA" },
++	{ "WSA AIF_CPS", NULL, "WSA_MCLK" },
++};
++
+ static int wsa_macro_component_probe(struct snd_soc_component *comp)
+ {
+ 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(comp);
+ 	struct wsa_macro *wsa = snd_soc_component_get_drvdata(comp);
+ 	const struct snd_soc_dapm_widget *widgets;
+ 	unsigned int num_widgets;
++	int ret;
+ 
+ 	snd_soc_component_init_regmap(comp, wsa->regmap);
+ 
+ 	wsa->spkr_gain_offset = WSA_MACRO_GAIN_OFFSET_M1P5_DB;
+@@ -2609,9 +2645,17 @@
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+-	return snd_soc_dapm_new_controls(dapm, widgets, num_widgets);
++	ret = snd_soc_dapm_new_controls(dapm, widgets, num_widgets);
++	if (ret || !wsa_macro_has_cps(comp->dev))
++		return ret;
++
++	ret = snd_soc_dapm_new_controls(dapm, wsa_cps_widgets, ARRAY_SIZE(wsa_cps_widgets));
++	if (ret)
++		return ret;
++
++	return snd_soc_dapm_add_routes(dapm, wsa_cps_routes, ARRAY_SIZE(wsa_cps_routes));
+ }
+ 
+ static int swclk_gate_enable(struct clk_hw *hw)
+ {
+@@ -2692,8 +2736,9 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct wsa_macro *wsa;
+ 	kernel_ulong_t flags;
+ 	void __iomem *base;
++	int num_dais = ARRAY_SIZE(wsa_macro_dai);
+ 	int ret, def_count;
+ 
+ 	flags = (kernel_ulong_t)device_get_match_data(dev);
+ 
+@@ -2822,11 +2867,12 @@
+ 	/* Bring out of reset */
+ 	regmap_update_bits(wsa->regmap, CDC_WSA_CLK_RST_CTRL_SWR_CONTROL,
+ 			   CDC_WSA_SWR_RST_EN_MASK, CDC_WSA_SWR_RST_DISABLE);
+ 
++	if (!wsa_macro_has_cps(dev))
++		num_dais = WSA_MACRO_AIF_CPS;
+ 	ret = devm_snd_soc_register_component(dev, &wsa_macro_component_drv,
+-					      wsa_macro_dai,
+-					      ARRAY_SIZE(wsa_macro_dai));
++					      wsa_macro_dai, num_dais);
+ 	if (ret)
+ 		goto err_rpm_put;
+ 
+ 	ret = wsa_macro_register_mclk_output(wsa);
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -154,8 +154,12 @@
+ 	default:
+ 		break;
+ 	}
+ 
++	if (cpu_dai->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(cpu_dai->id) &&
++	    IS_ERR_OR_NULL(qcom_snd_sdw_get_stream(substream)))
++		return -ENODEV;
++
+ 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
+ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+@@ -166,8 +170,66 @@
+ 
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static int pz13_cps_link(struct snd_soc_dai_link *link)
++{
++	struct snd_soc_dai_link_component *codec = link->codecs;
++	int i;
++
++	if (!link->no_pcm || link->num_codecs != 4 ||
++	    codec[0].of_node == codec[1].of_node)
++		return -EINVAL;
++
++	/* The zero-cell amplifier binding resolves to its playback DAI. */
++	for (i = 0; i < 2; i++)
++		if (!of_device_is_compatible(codec[i].of_node, "sdw20217020400"))
++			return -EINVAL;
++
++	codec[0].dai_name = "CPS";
++	codec[1].dai_name = "CPS";
++	link->capture_only = 1;
++	link->ignore_suspend = 0;
++	return 0;
++}
++
++static int pz13_cps_ready(struct snd_soc_pcm_runtime *rtd)
++{
++	static const char * const names[] = {
++		"CPS", "CPS", "SDW Pin12", "wsa_macro_cpsfeedback",
++	};
++	struct snd_soc_dai *dai;
++	unsigned int count = 0, mask = 0;
++	int i, ret;
++
++	if (rtd->dai_link->num_codecs != ARRAY_SIZE(names))
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		const struct snd_soc_pcm_stream *caps;
++
++		dai = snd_soc_rtd_to_codec(rtd, i);
++		if (!dai || !snd_soc_dai_name(dai))
++			return -EINVAL;
++		caps = &dai->driver->capture;
++
++		/* Older controllers also expose Pin12, but only as mono S16. */
++		if (strcmp(snd_soc_dai_name(dai), names[i]) ||
++		    dai->driver->playback.channels_max ||
++		    caps->channels_min != 2 || caps->channels_max != 2 ||
++		    caps->rates != SNDRV_PCM_RATE_24000 ||
++		    caps->formats != SNDRV_PCM_FMTBIT_S32_LE)
++			return -EINVAL;
++	}
++
++	dai = snd_soc_rtd_to_codec(rtd, 3);
++	ret = snd_soc_dai_get_channel_map(dai, &count, &mask, NULL, NULL);
++	if (ret)
++		return ret;
++
++	return count == 2 && mask == 3 ? 0 : -EINVAL;
++}
++
+ static int x1e80100_snd_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	const struct pz13_feedback *p = pz13_feedback_port(snd_soc_rtd_to_cpu(rtd, 0)->id);
+@@ -178,8 +240,13 @@
+ 			return -EINVAL;
+ 		ret = pz13_feedback_route(rtd, p);
+ 		if (ret)
+ 			return ret;
++		if (p->be == WSA_CODEC_DMA_TX_2) {
++			ret = pz13_cps_ready(rtd);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	return qcom_snd_sdw_startup(substream);
+ }
+@@ -190,20 +257,25 @@
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,
+ };
+ 
+-static void x1e80100_add_be_ops(struct snd_soc_card *card)
++static int x1e80100_add_be_ops(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_dai_link *link;
+ 	int i;
+ 
+ 	for_each_card_prelinks(card, i, link) {
++		if (link->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(link->id) &&
++		    pz13_cps_link(link))
++			return -EINVAL;
+ 		if (link->no_pcm == 1) {
+ 			link->init = x1e80100_snd_init;
+ 			link->be_hw_params_fixup = x1e80100_be_hw_params_fixup;
+ 			link->ops = &x1e80100_be_ops;
+ 		}
+ 	}
++
++	return 0;
+ }
+ 
+ static int x1e80100_platform_probe(struct platform_device *pdev)
+ {
+@@ -229,9 +301,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+ 	card->driver_name = of_device_get_match_data(dev);
+-	x1e80100_add_be_ops(card);
++	ret = x1e80100_add_be_ops(card);
++	if (ret)
++		return ret;
+ 
+ 	return devm_snd_soc_register_card(dev, card);
+ }
+ 

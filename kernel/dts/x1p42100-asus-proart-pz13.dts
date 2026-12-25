@@ -1257,6 +1257,7 @@
 	wake-gpios = <&tlmm 148 GPIO_ACTIVE_LOW>;
 
 	wifi@0 {
+		qcom,calibration-variant = "PZ36";
 		compatible = "pci17cb,1107";	/* pnp-resources.json PCI\VEN_17CB&DEV_1107&SUBSYS_E0EF105B */
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
 
@@ -1912,7 +1913,7 @@
 		reg = <0x08>;
 
 		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:831, no PZ13 ground truth (CLK3_A only listed at dsdt.dsl:4895, never voted) */
-		clocks = <&rpmhcc RPMH_RF_CLK3>;
+		clocks = <&rpmhcc RPMH_RF_CLK3_A>;
 
 		vdd-supply = <&vreg_rtmr0_1p15>;
 		vdd33-supply = <&vreg_rtmr0_3p3>;
@@ -1982,7 +1983,7 @@
 		reg = <0x08>;
 
 		/* ASSUMED: from x1-asus-zenbook-a14.dtsi:931, no PZ13 ground truth (CLK4_A only listed at dsdt.dsl:4900, never voted) */
-		clocks = <&rpmhcc RPMH_RF_CLK4>;
+		clocks = <&rpmhcc RPMH_RF_CLK4_A>;
 
 		vdd-supply = <&vreg_rtmr1_1p15>;
 		vdd33-supply = <&vreg_rtmr1_3p3>;
@@ -2239,3 +2240,53 @@
 
 /* ---- Phase 6 Worker 6: cameras (OV5675 front, OV13858 rear) ---- */
 #include "pz13-camera.dtsi"
+
+/* Keep the deeper cluster and system states out of awake idle. */
+&cluster_cl5 {
+	system-sleep-only;
+};
+
+&domain_ss3 {
+	system-sleep-only;
+};
+
+/* Let RPMh remove reference votes during system collapse. */
+&tcsr {
+	clocks = <&rpmhcc RPMH_CXO_CLK_A>;
+};
+
+&usb_1_ss0_hsphy {
+	clocks = <&rpmhcc RPMH_CXO_CLK_A>;
+};
+
+&usb_1_ss0_qmpphy {
+	clocks = <&gcc GCC_USB3_PRIM_PHY_AUX_CLK>,
+		 <&rpmhcc RPMH_CXO_CLK_A>,
+		 <&gcc GCC_USB3_PRIM_PHY_COM_AUX_CLK>,
+		 <&gcc GCC_USB3_PRIM_PHY_PIPE_CLK>,
+		 <&gcc GCC_USB4_0_PHY_P2RR2P_PIPE_CLK>;
+};
+
+&usb_mp_qmpphy0 {
+	clocks = <&gcc GCC_USB3_MP_PHY_AUX_CLK>,
+		 <&rpmhcc RPMH_CXO_CLK_A>,
+		 <&gcc GCC_USB3_MP_PHY_COM_AUX_CLK>,
+		 <&gcc GCC_USB3_MP_PHY_PIPE_0_CLK>;
+};
+
+&usb_mp_qmpphy1 {
+	clocks = <&gcc GCC_USB3_MP_PHY_AUX_CLK>,
+		 <&rpmhcc RPMH_CXO_CLK_A>,
+		 <&gcc GCC_USB3_MP_PHY_COM_AUX_CLK>,
+		 <&gcc GCC_USB3_MP_PHY_PIPE_1_CLK>;
+};
+
+/* The divided XO still carries the GCC and display consumers. */
+&bi_tcxo_div2 {
+	clocks = <&rpmhcc RPMH_CXO_CLK_A>;
+};
+
+/* Request fresh DDR statistics from AOSS when debugfs is read. */
+&{/soc@0/sram@c3f0000} {
+	qcom,qmp = <&aoss_qmp>;
+};

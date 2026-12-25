@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -30,6 +31,65 @@ def peak_magnitude(control, z):
     return abs((center + width * a) / (center + width / a))
 
 
+class MusicTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_linked_music(self):
+        if subprocess.call(["cc", "-E", "-include", "ladspa.h", "-"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL):
+            self.skipTest("requires LADSPA headers")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "music"
+            source = Path(__file__).with_name("test_speaker_music.c")
+            subprocess.run(["cc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            source, "-lm", "-o", exe], check=True)
+            subprocess.run([exe], check=True, timeout=30)
+
+    @unittest.skipUnless(shutil.which("spa-json-dump"), "requires PipeWire tools")
+    def test_stereo_music_rule(self):
+        def rules(path):
+            return json.loads(subprocess.check_output(["spa-json-dump", path]))
+        fixed = rules(CONFIG)["monitor.alsa.rules"][0]["matches"][0]
+        music = rules(CONFIG.with_name("pz13-music.conf"))
+        monitor, = music["monitor.alsa.rules"]
+        filter_rule, = music["node.software-dsp.rules"]
+        for rule in (monitor, filter_rule):
+            self.assertEqual(rule["matches"], [dict(fixed, **{"audio.channels": 2})])
+        props = monitor["actions"]["update-props"]
+        self.assertEqual(props["channelmix.max-volume"], 1)
+        self.assertEqual(props["node.force-rate"], 48000)
+        self.assertEqual(props["node.force-quantum"], 256)
+        self.assertEqual(props["audio.position"], ["FL", "FR"])
+        self.assertEqual(props["audio.format"], "S16LE")
+        self.assertEqual(props["audio.rate"], 48000)
+        self.assertIs(props["api.alsa.disable-mmap"], True)
+        self.assertEqual(props["api.alsa.period-size"], 480)
+        self.assertEqual(props["api.alsa.period-num"], 8)
+        self.assertIs(props["node.pause-on-idle"], False)
+        self.assertIs(props["pz13.music"], True)
+        chain = filter_rule["actions"]["create-filter"]["filter-graph"]
+        capture, playback = chain["capture.props"], chain["playback.props"]
+        self.assertIs(capture["filter.smart"], True)
+        self.assertEqual(capture["filter.smart.target"], {
+            "pz13.music": True, "audio.channels": 2,
+            "api.alsa.card.name": fixed["api.alsa.card.name"],
+            "device.profile.name": fixed["device.profile.name"],
+        })
+        for port in (capture, playback):
+            self.assertEqual(port["audio.rate"], 48000)
+            self.assertEqual(port["audio.position"], ["FL", "FR"])
+            self.assertIs(port["node.pause-on-idle"], False)
+        self.assertIs(playback["node.passive"], True)
+        self.assertIs(playback["node.dont-fallback"], True)
+        graph = chain["filter.graph"]
+        node, = graph["nodes"]
+        self.assertEqual(node["label"], "pz13_music")
+        self.assertEqual(node["plugin"], "/usr/local/lib/ladspa/pz13-music.so")
+        self.assertEqual(node["control"], {"Endpoint attenuation (dB)": 0, "Adaptive tone": 1})
+        self.assertEqual(graph["inputs"], ["music:In FL", "music:In FR"])
+        self.assertEqual(graph["outputs"], ["music:Out FL", "music:Out FR"])
+
+
 @unittest.skipUnless(shutil.which('spa-json-dump'), 'requires PipeWire tools')
 class SpeakerEQ(unittest.TestCase):
     def test_speaker_only(self):
@@ -44,6 +104,7 @@ class SpeakerEQ(unittest.TestCase):
             'media.class': 'Audio/Sink',
             'api.alsa.card.name': 'X1P42100-ASUS-ProArt-PZ13',
             'device.profile.name': 'HiFi: Speaker: sink',
+            'audio.channels': 4,
             'node.name': pattern,
         })
         self.assertTrue(pattern.startswith('~^') and pattern.endswith('$'))

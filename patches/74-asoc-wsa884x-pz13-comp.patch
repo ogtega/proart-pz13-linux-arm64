@@ -1,0 +1,75 @@
+Subject: [RFC PATCH] ASoC: wsa884x: program the second COMP offset and packing on PZ13
+
+The X1 COMP streams use a channel mask of 0xf. Master ports 2 and 5
+supply OffsetCtrl2 = 7 and BlockCtrl3 = 1. A SIMPLE peripheral port
+omits both writes. Use the existing REDUCED path on each amplifier's
+DP2 after checking the board mapping. Keep the shared table immutable.
+
+On Image74 both banks on both amplifiers read back 0 for OffsetCtrl2
+and 1 for BlockCtrl3 after prepare. With the change both return 7
+and 1 respectively. The gain effect is unverified.
+Preserve the current register gain override and all amplifier limits.
+No changes to BOOST, PBR, capture or other machines.
+
+Review reference. Included in the aggregate. Do not apply separately.
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -12,8 +12,9 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+@@ -2043,8 +2044,9 @@
+ 
+ static int wsa884x_probe(struct sdw_slave *pdev,
+ 			 const struct sdw_device_id *id)
+ {
++	struct sdw_dpn_prop *sinks = wsa884x_sink_dpn_prop;
+ 	struct device *dev = &pdev->dev;
+ 	struct wsa884x_priv *wsa884x;
+ 	unsigned int i;
+ 	int ret;
+@@ -2088,15 +2090,30 @@
+ 	/*
+ 	 * Port map index starts with 0, however the data port for this codec
+ 	 * are from index 1
+ 	 */
+-	if (of_property_read_u32_array(dev->of_node, "qcom,port-mapping", &pdev->m_port_map[1],
+-					WSA884X_MAX_SWR_PORTS))
++	ret = of_property_read_u32_array(dev->of_node, "qcom,port-mapping",
++					 &pdev->m_port_map[1], WSA884X_MAX_SWR_PORTS);
++	if (of_machine_is_compatible("asus,proart-pz13")) {
++		if (ret)
++			return dev_err_probe(dev, ret, "missing COMP port map\n");
++		if (pdev->id.unique_id > 1 ||
++		    pdev->m_port_map[WSA884X_PORT_COMP + 1] != 2 + 3 * pdev->id.unique_id)
++			return dev_err_probe(dev, -EINVAL, "unexpected COMP port map\n");
++
++		/* DP2 needs both OffsetCtrl2 and BlockCtrl3 in each bank. */
++		sinks = devm_kmemdup(dev, wsa884x_sink_dpn_prop,
++				     sizeof(wsa884x_sink_dpn_prop), GFP_KERNEL);
++		if (!sinks)
++			return -ENOMEM;
++		sinks[WSA884X_PORT_COMP].type = SDW_DPN_REDUCED;
++	} else if (ret) {
+ 		dev_dbg(dev, "Static Port mapping not specified\n");
++	}
+ 
+ 	pdev->prop.sink_ports = GENMASK(WSA884X_MAX_SWR_PORTS - 1, 0);
+ 	pdev->prop.simple_clk_stop_capable = true;
+-	pdev->prop.sink_dpn_prop = wsa884x_sink_dpn_prop;
++	pdev->prop.sink_dpn_prop = sinks;
+ 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY;
+ 
+ 	wsa884x_reset_deassert(wsa884x);
+ 	ret = devm_add_action_or_reset(dev, wsa884x_reset_powerdown, wsa884x);

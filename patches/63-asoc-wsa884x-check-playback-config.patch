@@ -1,0 +1,111 @@
+Subject: [RFC PATCH] ASoC: wsa884x: check PZ13 configuration before adding playback ports
+
+A warm open need not call runtime_resume. Before adding each speaker
+to the SoundWire stream, require an active, initialized slave and
+read its ID and two non-default configuration bytes over the bus.
+A mismatch rejects this setup without rewriting amplifier settings.
+
+PZ13 experiment only. Requires the observed BUS_ID convention. A
+stale reply, reset after the sample or loss of another setting can
+still pass. This does not check a running backend used by a second
+client, handle mute failure or provide electrical protection.
+
+Review only, against the aggregate. Excluded from the kernel series.
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2023, Linaro Ltd.
+---
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -10,12 +10,13 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/hwmon.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+ #include <linux/soundwire/sdw.h>
+@@ -1766,18 +1767,75 @@
+ 	.dapm_widgets = wsa884x_dapm_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(wsa884x_dapm_widgets),
+ 	.dapm_routes = wsa884x_audio_map,
+ 	.num_dapm_routes = ARRAY_SIZE(wsa884x_audio_map),
+ };
+ 
++/* A PCM open on an already active codec can skip runtime_resume. */
++static int wsa884x_pz13_check_config(struct wsa884x_priv *wsa)
++{
++	struct sdw_slave *slave = wsa->slave;
++	/* Check identity around two non-default bytes from wsa884x_reg_init. */
++	const struct reg_sequence checks[] = {
++		{ WSA884X_BUS_ID, slave->id.unique_id },
++		{ WSA884X_BOP2_PROG, 0x66 },
++		{ WSA884X_CDC_SPK_DSM_A3_0, 0xf3 },
++		{ WSA884X_BOP2_PROG, 0x66 },
++		{ WSA884X_BUS_ID, slave->id.unique_id },
++	};
++	unsigned int i, num;
++	int ret;
++
++	if (!of_machine_is_compatible("asus,proart-pz13"))
++		return 0;
++
++	ret = pm_runtime_get_if_in_use(wsa->dev);
++	if (ret <= 0)
++		return ret ?: -EAGAIN;
++
++	ret = -EAGAIN;
++	if (!mutex_trylock(&slave->sdw_dev_lock))
++		goto put;
++
++	num = READ_ONCE(slave->dev_num);
++	if (!slave->probed || !wsa->hw_init || !num || num > SDW_MAX_DEVICES)
++		goto unlock;
++
++	for (i = 0; i < ARRAY_SIZE(checks); i++) {
++		if (READ_ONCE(slave->status) != SDW_SLAVE_ATTACHED ||
++		    READ_ONCE(slave->dev_num) != num) {
++			ret = -ESTALE;
++			goto unlock;
++		}
++		ret = sdw_read_no_pm(slave, checks[i].reg);
++		if (ret < 0)
++			goto unlock;
++		if (ret != checks[i].def) {
++			ret = -EIO;
++			goto unlock;
++		}
++	}
++	ret = READ_ONCE(slave->status) == SDW_SLAVE_ATTACHED &&
++	      READ_ONCE(slave->dev_num) == num ? 0 : -ESTALE;
++unlock:
++	mutex_unlock(&slave->sdw_dev_lock);
++put:
++	pm_runtime_put_noidle(wsa->dev);
++	return ret;
++}
++
+ static int wsa884x_hw_params(struct snd_pcm_substream *substream,
+ 			     struct snd_pcm_hw_params *params,
+ 			     struct snd_soc_dai *dai)
+ {
+ 	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
+-	int i;
++	int i, ret;
++
++	ret = wsa884x_pz13_check_config(wsa884x);
++	if (ret)
++		return ret;
+ 
+ 	wsa884x->active_ports = 0;
+ 	for (i = 0; i < WSA884X_MAX_SWR_PORTS; i++) {
+ 		if (!wsa884x->port_enable[i])
+ 			continue;
+ 

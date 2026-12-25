@@ -1,0 +1,646 @@
+Subject: [RFC PATCH] soundwire: PZ13: release supply capture mode on close
+
+Increment to reviews 53 and 54. The PCM control is common to both
+banks. A transport refresh during disable or an unrelated stream
+can reprogram the port. Require an idle port, track the first write
+and remove the master before turning off the owned mode. Refuse
+another capture after uncertain cleanup. Only the PZ13 capture opts
+into clearing partial enables. Stop bank changes on this bus if a
+switch fails while the capture is attached or cleanup itself fails.
+
+Experimental only. No change to amplifier controls or gain. Register
+readback needs hardware confirmation. Not in the kernel series.
+SPDX-License-Identifier: GPL-2.0
+SoundWire core SPDX-License-Identifier: (GPL-2.0 OR BSD-3-Clause)
+Copyright(c) 2015-18 Intel Corporation.
+SoundWire headers Copyright(c) 2015-17 Intel Corporation.
+Machine driver Copyright (c) 2023, Linaro Limited
+Controller Copyright (c) 2019, Linaro Limited
+Machine helper Copyright (c) 2018-2023, Linaro Limited
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+---
+diff --git a/include/linux/soundwire/sdw.h b/include/linux/soundwire/sdw.h
+--- a/include/linux/soundwire/sdw.h
++++ b/include/linux/soundwire/sdw.h
+@@ -1027,8 +1027,9 @@
+  * @debugfs: Bus debugfs (optional)
+  * @multi_link: Store bus property that indicates if multi links
+  * are supported. This flag is populated by drivers after reading
+  * appropriate firmware (ACPI/DT).
++ * @bank_error: bank state uncertain, block stream changes until controller reprobe
+  * @lane_used_bandwidth: how much bandwidth in bits per second is used by each lane
+  */
+ struct sdw_bus {
+ 	struct device *dev;
+@@ -1062,8 +1063,9 @@
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *debugfs;
+ #endif
+ 	bool multi_link;
++	bool bank_error;
+ 	unsigned int lane_used_bandwidth[SDW_MAX_LANES];
+ };
+ 
+ struct sdw_stream_runtime *sdw_alloc_stream(const char *stream_name, enum sdw_stream_type type);
+diff --git a/drivers/soundwire/bus.h b/drivers/soundwire/bus.h
+--- a/drivers/soundwire/bus.h
++++ b/drivers/soundwire/bus.h
+@@ -161,8 +161,10 @@
+  * @slave_rt_list: Slave runtime list
+  * @port_list: List of Master Ports configured for this stream, can be zero.
+  * @stream_node: sdw_stream_runtime master_list node
+  * @bus_node: sdw_bus m_rt_list node
++ * @clear_on_error: clear partial port enables on this single-link capture
++ * @clear_after_switch: clear the previous active bank after deprepare
+  */
+ struct sdw_master_runtime {
+ 	struct sdw_bus *bus;
+ 	struct sdw_stream_runtime *stream;
+@@ -171,8 +173,10 @@
+ 	struct list_head slave_rt_list;
+ 	struct list_head port_list;
+ 	struct list_head stream_node;
+ 	struct list_head bus_node;
++	bool clear_on_error;
++	bool clear_after_switch;
+ };
+ 
+ struct sdw_transport_data {
+ 	int hstart;
+diff --git a/drivers/soundwire/stream.c b/drivers/soundwire/stream.c
+--- a/drivers/soundwire/stream.c
++++ b/drivers/soundwire/stream.c
+@@ -391,28 +391,32 @@
+ static int sdw_enable_disable_ports(struct sdw_master_runtime *m_rt, bool en)
+ {
+ 	struct sdw_port_runtime *s_port, *m_port;
+ 	struct sdw_slave_runtime *s_rt;
+-	int ret = 0;
++	int ret, first = 0;
+ 
+ 	/* Enable/Disable Slave port(s) */
+ 	list_for_each_entry(s_rt, &m_rt->slave_rt_list, m_rt_node) {
+ 		list_for_each_entry(s_port, &s_rt->port_list, port_node) {
+ 			ret = sdw_enable_disable_slave_ports(m_rt->bus, s_rt,
+ 							     s_port, en);
+-			if (ret < 0)
++			if (ret < 0 && (en || !m_rt->clear_on_error))
+ 				return ret;
++			if (ret < 0 && !first)
++				first = ret;
+ 		}
+ 	}
+ 
+ 	/* Enable/Disable Master port(s) */
+ 	list_for_each_entry(m_port, &m_rt->port_list, port_node) {
+ 		ret = sdw_enable_disable_master_ports(m_rt, m_port, en);
+-		if (ret < 0)
++		if (ret < 0 && (en || !m_rt->clear_on_error))
+ 			return ret;
+-	}
+-
+-	return 0;
++		if (ret < 0 && !first)
++			first = ret;
++	}
++
++	return first;
+ }
+ 
+ static int sdw_do_port_prep(struct sdw_slave_runtime *s_rt,
+ 			    struct sdw_prepare_ch prep_ch,
+@@ -951,8 +955,19 @@
+ 		}
+ 	}
+ 
+ msg_unlock:
++	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
++		struct sdw_master_runtime *other;
++
++		bus = m_rt->bus;
++		list_for_each_entry(other, &bus->m_rt_list, bus_node)
++			if (other->clear_on_error) {
++				bus->bank_error = true;
++				dev_err(bus->dev, "Capture bank switch uncertain, stopping transitions\n");
++				break;
++			}
++	}
+ 
+ 	if (multi_link) {
+ 		list_for_each_entry(m_rt, &stream->master_list, stream_node) {
+ 			bus = m_rt->bus;
+@@ -1435,20 +1450,26 @@
+  * Acquire bus_lock for each of the master runtime(m_rt) part of this
+  * stream to reconfigure the bus.
+  * NOTE: This function is called from SoundWire stream ops and is
+  * expected that a global lock is held before acquiring bus_lock.
+- */
+-static void sdw_acquire_bus_lock(struct sdw_stream_runtime *stream)
++ * All locks remain held even on error. Release them on every exit.
++ */
++static int sdw_acquire_bus_lock(struct sdw_stream_runtime *stream)
+ {
+ 	struct sdw_master_runtime *m_rt;
+ 	struct sdw_bus *bus;
++	int ret = 0;
+ 
+ 	/* Iterate for all Master(s) in Master list */
+ 	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
+ 		bus = m_rt->bus;
+ 
+ 		mutex_lock(&bus->bus_lock);
+-	}
++		if (bus->bank_error)
++			ret = -EIO;
++	}
++
++	return ret;
+ }
+ 
+ /**
+  * sdw_release_bus_lock: Release bus lock for all Master runtime(s)
+@@ -1560,9 +1581,11 @@
+ 		pr_err("SoundWire: Handle not found for stream\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	sdw_acquire_bus_lock(stream);
++	ret = sdw_acquire_bus_lock(stream);
++	if (ret)
++		goto state_err;
+ 
+ 	if (stream->state == SDW_STREAM_PREPARED) {
+ 		ret = 0;
+ 		goto state_err;
+@@ -1593,8 +1616,22 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL(sdw_prepare_stream);
+ 
++/* Only retry a channel clear, never an enable or a bank switch. */
++static int sdw_clear_capture_ports(struct sdw_master_runtime *m_rt)
++{
++	struct sdw_bus *bus = m_rt->bus;
++	int ret = sdw_enable_disable_ports(m_rt, false);
++
++	if (ret) {
++		bus->bank_error = true;
++		dev_err(bus->dev, "Capture bank cleanup failed: %d\n", ret);
++	}
++
++	return ret;
++}
++
+ static int _sdw_enable_stream(struct sdw_stream_runtime *stream)
+ {
+ 	struct sdw_master_runtime *m_rt;
+ 	struct sdw_bus *bus;
+@@ -1615,8 +1652,10 @@
+ 		ret = sdw_enable_disable_ports(m_rt, true);
+ 		if (ret < 0) {
+ 			dev_err(bus->dev,
+ 				"Enable port(s) failed ret: %d\n", ret);
++			if (m_rt->clear_on_error)
++				sdw_clear_capture_ports(m_rt);
+ 			return ret;
+ 		}
+ 	}
+ 
+@@ -1645,9 +1684,11 @@
+ 		pr_err("SoundWire: Handle not found for stream\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	sdw_acquire_bus_lock(stream);
++	ret = sdw_acquire_bus_lock(stream);
++	if (ret)
++		goto state_err;
+ 
+ 	if (stream->state == SDW_STREAM_ENABLED) {
+ 		ret = 0;
+ 		goto state_err;
+@@ -1671,18 +1712,20 @@
+ 
+ static int _sdw_disable_stream(struct sdw_stream_runtime *stream)
+ {
+ 	struct sdw_master_runtime *m_rt;
+-	int ret;
++	int ret, first = 0;
+ 
+ 	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
+ 		struct sdw_bus *bus = m_rt->bus;
+ 
+ 		/* Disable port(s) */
+ 		ret = sdw_enable_disable_ports(m_rt, false);
+ 		if (ret < 0) {
+ 			dev_err(bus->dev, "Disable port(s) failed: %d\n", ret);
+-			return ret;
++			if (!m_rt->clear_on_error || sdw_clear_capture_ports(m_rt))
++				return ret;
++			first = ret;
+ 		}
+ 	}
+ 	stream->state = SDW_STREAM_DISABLED;
+ 
+@@ -1692,16 +1735,18 @@
+ 		/* Program params */
+ 		ret = sdw_program_params(bus, false);
+ 		if (ret < 0) {
+ 			dev_err(bus->dev, "%s: Program params failed: %d\n", __func__, ret);
+-			return ret;
++			/* The old bank stays active until deprepare switches away. */
++			m_rt->clear_after_switch = m_rt->clear_on_error;
++			return first ?: ret;
+ 		}
+ 	}
+ 
+ 	ret = do_bank_switch(stream);
+ 	if (ret < 0) {
+ 		pr_err("%s: do_bank_switch failed: %d\n", __func__, ret);
+-		return ret;
++		return first ?: ret;
+ 	}
+ 
+ 	/* make sure alternate bank (previous current) is also disabled */
+ 	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
+@@ -1710,13 +1755,15 @@
+ 		/* Disable port(s) */
+ 		ret = sdw_enable_disable_ports(m_rt, false);
+ 		if (ret < 0) {
+ 			dev_err(bus->dev, "Disable port(s) failed: %d\n", ret);
+-			return ret;
+-		}
+-	}
+-
+-	return 0;
++			if (m_rt->clear_on_error)
++				sdw_clear_capture_ports(m_rt);
++			return first ?: ret;
++		}
++	}
++
++	return first;
+ }
+ 
+ /**
+  * sdw_disable_stream() - Disable SoundWire stream
+@@ -1733,9 +1780,11 @@
+ 		pr_err("SoundWire: Handle not found for stream\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	sdw_acquire_bus_lock(stream);
++	ret = sdw_acquire_bus_lock(stream);
++	if (ret)
++		goto state_err;
+ 
+ 	if (stream->state == SDW_STREAM_DISABLED) {
+ 		ret = 0;
+ 		goto state_err;
+@@ -1819,9 +1868,20 @@
+ 			return ret;
+ 		}
+ 	}
+ 
+-	return do_bank_switch(stream);
++	ret = do_bank_switch(stream);
++	if (ret)
++		return ret;
++
++	list_for_each_entry(m_rt, &stream->master_list, stream_node) {
++		if (m_rt->clear_after_switch) {
++			m_rt->clear_after_switch = false;
++			return sdw_clear_capture_ports(m_rt);
++		}
++	}
++
++	return 0;
+ }
+ 
+ /**
+  * sdw_deprepare_stream() - Deprepare SoundWire stream
+@@ -1838,9 +1898,11 @@
+ 		pr_err("SoundWire: Handle not found for stream\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	sdw_acquire_bus_lock(stream);
++	ret = sdw_acquire_bus_lock(stream);
++	if (ret)
++		goto state_err;
+ 
+ 	if (stream->state == SDW_STREAM_DEPREPARED) {
+ 		ret = 0;
+ 		goto state_err;
+@@ -1854,8 +1916,15 @@
+ 		goto state_err;
+ 	}
+ 
+ 	ret = _sdw_deprepare_stream(stream);
++	if (ret) {
++		struct sdw_master_runtime *m_rt;
++
++		list_for_each_entry(m_rt, &stream->master_list, stream_node)
++			if (m_rt->clear_after_switch)
++				m_rt->bus->bank_error = true;
++	}
+ 
+ state_err:
+ 	sdw_release_bus_lock(stream);
+ 	return ret;
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -191,8 +191,10 @@
+ #define PZ13_CPS_PCM_CTRL	0x1d54
+ 
+ struct qcom_swrm_ctrl {
+ 	bool pz13_cps;
++	bool cps_active;
++	bool cps_fault;
+ 	struct sdw_bus bus;
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	u32 max_reg;
+@@ -1104,10 +1106,69 @@
+ {
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	u32 offset = ctrl->reg_layout[SWRM_OFFSET_DP_BLOCK_CTRL_1];
+ 
++	/* Fixed-width PDM ports leave both fields unset. */
++	if (ctrl->pz13_cps) {
++		if (!p_params->num && !p_params->bps)
++			return 0;
++		if (!p_params->num || !p_params->bps || p_params->num > ctrl->nports)
++			return -EINVAL;
++	}
++
+ 	return ctrl->reg_write(ctrl, SWRM_DPn_BLOCK_CTRL_1(offset, p_params->num),
+ 				p_params->bps - 1);
++}
++
++static int pz13_cps_idle(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 offset = ctrl->reg_layout[SWRM_OFFSET_DP_PORT_CTRL_BANK];
++	int bank;
++	u32 val;
++
++	for (bank = 0; bank < 2; bank++) {
++		u32 reg = SWRM_DPn_PORT_CTRL_BANK(offset, PZ13_CPS_PORT, bank);
++
++		if (ctrl->reg_read(ctrl, reg, &val))
++			return -EIO;
++		if (val >> SWRM_DP_PORT_CTRL_EN_CHAN_SHFT)
++			return -EBUSY;
++	}
++
++	return 0;
++}
++
++static int pz13_cps_mode(struct qcom_swrm_ctrl *ctrl, u32 mode)
++{
++	u32 val;
++
++	if (ctrl->reg_write(ctrl, PZ13_CPS_PCM_CTRL, mode) ||
++	    ctrl->reg_read(ctrl, PZ13_CPS_PCM_CTRL, &val) || val != mode)
++		return -EIO;
++
++	return 0;
++}
++
++/* Called under bus_lock, including refreshes for other streams. */
++static int pz13_cps_enable(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 val;
++	int ret;
++
++	if (ctrl->reg_read(ctrl, PZ13_CPS_PCM_CTRL, &val))
++		return -EIO;
++	if (ctrl->cps_active)
++		return val == 3 ? 0 : -EIO;
++	if (val)
++		return -EBUSY;
++
++	ret = pz13_cps_idle(ctrl);
++	if (ret)
++		return ret;
++
++	/* A failed write or readback can still leave the register set. */
++	ctrl->cps_active = true;
++	return pz13_cps_mode(ctrl, 3);
+ }
+ 
+ static int qcom_swrm_transport_params(struct sdw_bus *bus,
+ 				      struct sdw_transport_params *params,
+@@ -1125,9 +1186,9 @@
+ 
+ 	value = pcfg->off1 << SWRM_DP_PORT_CTRL_OFFSET1_SHFT;
+ 	if (ctrl->pz13_cps && params->port_num == PZ13_CPS_PORT) {
+ 		/* The PCM enable is unbanked. No second offset on this port. */
+-		ret = ctrl->reg_write(ctrl, PZ13_CPS_PCM_CTRL, 3);
++		ret = pz13_cps_enable(ctrl);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+ 		value |= pcfg->off2 << SWRM_DP_PORT_CTRL_OFFSET2_SHFT;
+@@ -1209,9 +1270,9 @@
+ 
+ 	if (enable_ch->enable)
+ 		val |= (enable_ch->ch_mask << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
+ 	else
+-		val &= ~(0xff << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
++		val &= ~(0xffU << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
+ 
+ 	return ctrl->reg_write(ctrl, reg, val);
+ }
+ 
+@@ -1456,17 +1517,55 @@
+ 	if (IS_ERR_OR_NULL(stream) || !list_is_singular(&stream->master_list))
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&ctrl->port_lock);
++	if (ctrl->cps_fault)
++		return -EIO;
+ 	m_rt = list_first_entry(&stream->master_list, struct sdw_master_runtime, stream_node);
+ 	if (m_rt->stream != stream || pz13_cps_pair(ctrl, m_rt))
+ 		return -EINVAL;
+ 	if (!list_empty(&m_rt->port_list) || test_bit(PZ13_CPS_PORT, &ctrl->port_mask))
+ 		return -EBUSY;
+ 
+ 	ret = sdw_stream_add_master(&ctrl->bus, &cfg, &port, 1, stream);
+-	if (!ret)
++	if (!ret) {
++		guard(mutex)(&ctrl->bus.bus_lock);
++
++		m_rt->clear_on_error = true;
+ 		set_bit(PZ13_CPS_PORT, &ctrl->port_mask);
++	}
++
++	return ret;
++}
++
++static int pz13_cps_release(struct qcom_swrm_ctrl *ctrl, struct sdw_stream_runtime *stream)
++{
++	int ret = 0;
++
++	if (IS_ERR_OR_NULL(stream))
++		return 0;
++
++	guard(mutex)(&ctrl->port_lock);
++	/* Port 13 is exclusive to this master. Drain bank refreshes before clearing. */
++	if (stream->m_rt_count) {
++		sdw_stream_remove_master(&ctrl->bus, stream);
++		clear_bit(PZ13_CPS_PORT, &ctrl->port_mask);
++	}
++
++	/* If hw_free could not confirm zero, try once more at close. */
++	if (ctrl->cps_active) {
++		guard(mutex)(&ctrl->bus.bus_lock);
++
++		ret = pz13_cps_mode(ctrl, 0);
++		if (!ret) {
++			ctrl->cps_active = false;
++			ret = pz13_cps_idle(ctrl);
++		}
++		if (ret) {
++			ctrl->cps_fault = true;
++			dev_err(ctrl->dev, "CPS port stop unconfirmed: %d\n", ret);
++		}
++	}
+ 
+ 	return ret;
+ }
+ 
+@@ -1499,11 +1598,10 @@
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+ 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+ 
+-	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1 &&
+-	    (IS_ERR_OR_NULL(sruntime) || !sruntime->m_rt_count))
+-		return 0;
++	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
++		return pz13_cps_release(ctrl, sruntime);
+ 
+ 	qcom_swrm_stream_free_ports(ctrl, sruntime);
+ 	sdw_stream_remove_master(&ctrl->bus, sruntime);
+ 
+@@ -1519,12 +1617,10 @@
+ 		struct sdw_stream_runtime *old = ctrl->sruntime[dai->id];
+ 
+ 		if (stream && old)
+ 			return -EBUSY;
+-		if (!stream && old && old->m_rt_count) {
+-			qcom_swrm_stream_free_ports(ctrl, old);
+-			sdw_stream_remove_master(&ctrl->bus, old);
+-		}
++		if (stream && ctrl->cps_fault)
++			return -EIO;
+ 	}
+ 	ctrl->sruntime[dai->id] = stream;
+ 
+ 	return 0;
+@@ -1558,8 +1654,11 @@
+ static void qcom_swrm_shutdown(struct snd_pcm_substream *substream,
+ 			       struct snd_soc_dai *dai)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
++
++	if (ctrl->pz13_cps && dai->id == PZ13_CPS_PORT - 1)
++		pz13_cps_release(ctrl, ctrl->sruntime[dai->id]);
+ 
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+ 	pm_runtime_put_autosuspend(ctrl->dev);
+diff --git a/sound/soc/qcom/sdw.c b/sound/soc/qcom/sdw.c
+--- a/sound/soc/qcom/sdw.c
++++ b/sound/soc/qcom/sdw.c
+@@ -226,11 +226,17 @@
+ 		return 0;
+ 
+ 	sruntime = qcom_snd_sdw_get_stream(substream);
+ 	if (sruntime && *stream_prepared) {
+-		sdw_disable_stream(sruntime);
+-		sdw_deprepare_stream(sruntime);
++		int stop = sdw_disable_stream(sruntime);
++		int release = sdw_deprepare_stream(sruntime);
++
+ 		*stream_prepared = false;
++		if ((stop || release) && cpu_dai->id == WSA_CODEC_DMA_TX_2 &&
++		    of_machine_is_compatible("asus,proart-pz13")) {
++			dev_err(cpu_dai->dev, "CPS disable %d, deprepare %d\n", stop, release);
++			return stop ?: release;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -21,8 +21,9 @@
+ 	struct snd_soc_card *card;
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	bool jack_setup;
++	bool cps_fault;
+ };
+ 
+ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+@@ -154,22 +155,34 @@
+ 	default:
+ 		break;
+ 	}
+ 
+-	if (cpu_dai->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(cpu_dai->id) &&
+-	    IS_ERR_OR_NULL(qcom_snd_sdw_get_stream(substream)))
+-		return -ENODEV;
+-
+-	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
++	if (cpu_dai->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(cpu_dai->id)) {
++		if (data->cps_fault)
++			return -EIO;
++		if (IS_ERR_OR_NULL(qcom_snd_sdw_get_stream(substream)))
++			return -ENODEV;
++	}
++
++	ret = qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
++	if (ret && cpu_dai->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(cpu_dai->id))
++		data->cps_fault = true;
++
++	return ret;
+ }
+ 
+ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+-
+-	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
++	int ret;
++
++	ret = qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
++	if (ret && cpu_dai->id == WSA_CODEC_DMA_TX_2 && pz13_feedback_port(cpu_dai->id))
++		data->cps_fault = true;
++
++	return ret;
+ }
+ 
+ static int pz13_cps_link(struct snd_soc_dai_link *link)
+ {
+@@ -241,8 +254,13 @@
+ 		ret = pz13_feedback_route(rtd, p);
+ 		if (ret)
+ 			return ret;
+ 		if (p->be == WSA_CODEC_DMA_TX_2) {
++			struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++			/* A failed bank change can leave a peripheral channel enabled. */
++			if (data->cps_fault)
++				return -EIO;
+ 			ret = pz13_cps_ready(rtd);
+ 			if (ret)
+ 				return ret;
+ 		}
