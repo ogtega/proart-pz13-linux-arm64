@@ -382,8 +382,20 @@ on the host interval within 1 ms.
 
 The protected graph passed its checks 444 ms after kernel suspend exit.
 Playback and both sensor paths reopened, with the same supervisor,
-EQ output, volume, mute and amplifier settings. The user heard no hiss.
-No guard fault or service restart appeared through clock resynchronization.
+EQ output, volume, mute and amplifier settings. The user heard no hiss
+and confirmed clear playback when resuming their own media. There
+was no guard fault or service restart through clock resynchronization
+and the check nine minutes after wake. The same tested command was
+retained for the user without restarting audio.
 All three paths close together, so these tests cannot distinguish which
 one prevented deep sleep. First audible output latency and long-term
 battery savings remain unmeasured.
+
+The desktop also lost its speaker output across logout and sign-in.
+The user manager stayed running. PipeWire restarted but the speaker
+service remained stopped, leaving only a dummy sink. Starting the
+original speaker unit restored the prior output and volume. A per-user
+[systemd dependency](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+now requests that same unit when PipeWire starts. Verifying PipeWire
+alone queued one speaker start with this link and none without it.
+A fresh login with the link in place remains untested.
