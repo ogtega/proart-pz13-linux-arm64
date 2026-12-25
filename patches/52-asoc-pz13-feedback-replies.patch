@@ -1,0 +1,582 @@
+Subject: [RFC PATCH] ASoC: qcom: validate PZ13 packed capture completions
+
+Record each submitted buffer until its matching reply. Only advance
+the PCM position after a complete, timely response. Requeue after
+ALSA consumption. Require close after stop and refuse another open
+on a failed graph stop. Drain router dispatch before releasing
+feedback callback state. Report the reason for a rejected block
+without printing addresses or sample data. Bound timestamp error
+to a one-microsecond span over the entire open stream. Before each
+CPS read, mark the released slot and check both halves of every word
+before publishing it. The low byte leaves only code 675 ambiguous
+in the active range 465..930. A consumer must bound that reading
+across 512..767. This cannot detect replay or stale upstream data.
+
+Use the period from reference 51 for the CPS layout, reply frame
+count, timestamp and steady deadlines. Keep the 60 ms startup bound.
+Use raw elapsed time plus time spent suspended. Host clock adjustments
+must not accumulate as apparent DSP drift or extend a reply deadline.
+Diagnostic source experiment following reference 51. No playback
+watchdog, sample integrity guarantee or amplifier commands. Outside
+the build series.
+SPDX-License-Identifier: GPL-2.0
+Original drivers Copyright (c) 2020, 2021, Linaro Limited
+Original router Copyright (c) 2011-2017, The Linux Foundation
+Copyright (c) 2018, Linaro Limited
+---
+diff --git a/include/linux/soc/qcom/apr.h b/include/linux/soc/qcom/apr.h
+--- a/include/linux/soc/qcom/apr.h
++++ b/include/linux/soc/qcom/apr.h
+@@ -191,6 +191,7 @@
+ gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
+ 				gpr_port_cb cb, void *priv);
+ void gpr_free_port(gpr_port_t *port);
++void gpr_free_port_sync(gpr_port_t *port);
+ int gpr_send_port_pkt(gpr_port_t *port, const struct gpr_pkt *pkt);
+ int gpr_send_pkt(gpr_device_t *gdev, const struct gpr_pkt *pkt);
+ 
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -74,7 +74,7 @@
+ }
+ EXPORT_SYMBOL_GPL(apr_send_pkt);
+ 
+-void gpr_free_port(gpr_port_t *port)
++static void __gpr_free_port(gpr_port_t *port, bool sync)
+ {
+ 	struct packet_router *gpr = port->pr;
+ 	unsigned long flags;
+@@ -83,9 +83,24 @@
+ 	idr_remove(&gpr->svcs_idr, port->id);
+ 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
+ 
++	/* A dispatch that found this port before removal may still be running. */
++	if (sync)
++		flush_work(&gpr->rx_work);
+ 	kfree(port);
+ }
++
++void gpr_free_port(gpr_port_t *port)
++{
++	__gpr_free_port(port, false);
++}
+ EXPORT_SYMBOL_GPL(gpr_free_port);
++
++/* Sleepable teardown only. Never call from the router worker. */
++void gpr_free_port_sync(gpr_port_t *port)
++{
++	__gpr_free_port(port, true);
++}
++EXPORT_SYMBOL_GPL(gpr_free_port_sync);
+ 
+ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
+ 				gpr_port_cb cb,	void *priv)
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -880,6 +880,7 @@
+ };
+ 
+ struct audioreach_graph_info {
++	bool feedback_quarantined;
+ 	int id;
+ 	uint32_t mem_map_handle;
+ 	uint32_t pos_buf_mem_map_handle;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -16,6 +16,7 @@
+ #include <linux/soc/qcom/apr.h>
+ #include "../common.h"
+ #include "audioreach.h"
++#include "../pz13-feedback-period.h"
+ 
+ #define APM_PORT_MAX		LPASS_MAX_PORT
+ #define APM_PORT_MAX_AUDIO_CHAN_CNT 8
+@@ -96,7 +97,32 @@
+ 
+ typedef void (*q6apm_cb) (uint32_t opcode, uint32_t token,
+ 			  void *payload, void *priv);
++#define Q6APM_FEEDBACK_TIMEOUT		(60ULL * NSEC_PER_MSEC)
++#define Q6APM_PERIOD_US			(PZ13_PERIOD_MS * 1000)
++#define Q6APM_PERIOD_NS			(PZ13_PERIOD_MS * NSEC_PER_MSEC)
++
++/* The DSP clock does not follow NTP slews. Count suspend so old data expires. */
++static inline u64 pz13_audio_ns(void)
++{
++	return ktime_get_raw_ns() + ktime_to_ns(ktime_mono_to_any(0, TK_OFFS_BOOT));
++}
++
++struct q6apm_feedback {
++	phys_addr_t base;
++	u32 bytes, map, next;
++	u32 pending[PZ13_PERIODS];
++	u32 (*cps)[24 * 2 * PZ13_PERIOD_MS];
++	u64 deadline, stamp, arrival;
++	s64 late, early;
++	int last_adjustment;
++	bool started, running, notify;
++	struct delayed_work work;
++	struct q6apm_graph *graph;
++	struct snd_pcm_substream *substream;
++};
++
+ struct q6apm_graph {
++	struct q6apm_feedback *feedback;
+ 	void *priv;
+ 	q6apm_cb cb;
+ 	uint32_t id;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -17,6 +17,7 @@
+ #include <sound/pcm.h>
+ #include "audioreach.h"
+ #include "q6apm.h"
++#include "../pz13-feedback.h"
+ 
+ /* Graph Management */
+ struct apm_graph_mgmt_cmd {
+@@ -510,13 +511,195 @@
+ }
+ EXPORT_SYMBOL_GPL(q6apm_write_async);
+ 
++/* Reserve the slot-number range for ordinary PCM. Never recycle a cookie. */
++static atomic64_t feedback_cookie = ATOMIC64_INIT(0xffff);
++/* Missing byte 1 leaves V < 256. Missing byte 0 can still look like 675. */
++#define CPS_UNWRITTEN 0xfffffca3U
++
++static int feedback_read(struct q6apm_graph *graph)
++{
++	struct q6apm_feedback *f = graph->feedback;
++	struct audioreach_graph_data *tx = &graph->tx_data;
++	struct data_cmd_rd_sh_mem_ep_data_buffer_v2 *cmd;
++	struct gpr_pkt *pkt __free(kfree) = NULL;
++	struct audio_buffer *ab;
++	u64 cookie;
++	u32 slot;
++	int ret;
++
++	guard(mutex)(&graph->lock);
++	slot = tx->dsp_buf;
++	if (!f->running || !tx->buf || tx->num_periods != PZ13_PERIODS ||
++	    slot >= PZ13_PERIODS || f->pending[slot] || !f->map ||
++	    pz13_audio_ns() >= f->deadline ||
++	    READ_ONCE(graph->info->mem_map_handle) != f->map)
++		goto fail;
++
++	ab = &tx->buf[slot];
++	if (ab->size != f->bytes || ab->phys != f->base + slot * f->bytes)
++		goto fail;
++
++	cookie = atomic64_inc_return(&feedback_cookie);
++	if (cookie > U32_MAX)
++		goto fail;
++
++	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
++				    cookie, graph->port->id, graph->shm_iid);
++	if (IS_ERR(pkt))
++		goto fail;
++	cmd = (void *)pkt + GPR_HDR_SIZE;
++	cmd->buf_addr_lsw = lower_32_bits(ab->phys);
++	cmd->buf_addr_msw = upper_32_bits(ab->phys);
++	cmd->mem_map_handle = f->map;
++	cmd->buf_size = f->bytes;
++	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
++
++	/* First submission or a whole slot released by the capture ACK. */
++	if (f->cps) {
++		memset32(f->cps[slot], CPS_UNWRITTEN, ARRAY_SIZE(*f->cps));
++		dma_wmb();
++	}
++
++	/* rpmsg_trysend returns synchronously. The RX worker takes graph->lock. */
++	ret = gpr_send_port_pkt(graph->port, pkt);
++	if (ret != pkt->hdr.pkt_size)
++		goto fail;
++	f->pending[slot] = cookie;
++	tx->dsp_buf = (slot + 1) % PZ13_PERIODS;
++	return ret;
++fail:
++	if (f->running)
++		pr_warn_ratelimited("PZ13 feedback: read submission failed at slot %u\n", slot);
++	f->running = false;
++	return -EPIPE;
++}
++
++/* PZ13 firmware returns 14 words, without the offset in the legacy struct. */
++static void feedback_done(struct q6apm_graph *graph, const struct gpr_resp_pkt *data)
++{
++	struct q6apm_feedback *f = graph->feedback;
++	const struct gpr_hdr *hdr = &data->hdr;
++	const char *reason = "ring";
++	s64 step = 0;
++	u32 w[14];
++	u64 now, stamp, addr;
++	u32 slot;
++
++	guard(mutex)(&graph->lock);
++	if (!f->running)
++		return;
++
++	slot = f->next;
++	now = pz13_audio_ns();
++	if (!graph->tx_data.buf || graph->tx_data.num_periods != PZ13_PERIODS ||
++	    slot >= PZ13_PERIODS)
++		goto bad;
++	reason = "empty slot";
++	if (!f->pending[slot])
++		goto bad;
++	if (hdr->token != f->pending[slot]) {
++		reason = "unknown token";
++		for (unsigned int i = 0; i < ARRAY_SIZE(f->pending); i++)
++			if (hdr->token && hdr->token == f->pending[i])
++				reason = "out of order";
++		goto bad;
++	}
++	reason = "port";
++	if (hdr->src_port != graph->shm_iid || hdr->dest_port != graph->port->id)
++		goto bad;
++	reason = "domain";
++	if (hdr->src_domain != audioreach_gpr_dest_domain(graph->apm->gdev) ||
++	    hdr->dest_domain != GPR_DOMAIN_ID_APPS)
++		goto bad;
++	reason = "payload";
++	if (data->payload_size != sizeof(w) || !data->payload)
++		goto bad;
++	reason = "late reply";
++	if (now >= f->deadline)
++		goto bad;
++
++	memcpy(w, data->payload, sizeof(w));
++	addr = (u64)w[2] << 32 | w[1];
++	stamp = (u64)w[6] << 32 | w[5];
++	reason = "status or mapping";
++	if (w[0] || addr != f->base + slot * f->bytes ||
++	    addr != graph->tx_data.buf[slot].phys ||
++	    w[3] != f->map || w[3] != READ_ONCE(graph->info->mem_map_handle))
++		goto bad;
++	reason = "length or flags";
++	if (w[4] != f->bytes || w[4] != graph->tx_data.buf[slot].size ||
++	    w[7] != BIT(31) || w[8] != PZ13_PERIOD_MS ||
++	    memchr_inv(w + 9, 0, 5 * sizeof(*w)))
++		goto bad;
++	reason = "timestamp";
++	if (f->stamp)
++		step = (s64)(stamp - f->stamp);
++	if (!stamp || stamp <= f->stamp)
++		goto bad;
++	if (f->stamp && step != Q6APM_PERIOD_US) {
++		/* Nonzero corrections must alternate, even across exact steps.
++		 * This bounds the entire timestamp residual span to 1 us.
++		 */
++		if (step < Q6APM_PERIOD_US - 1 || step > Q6APM_PERIOD_US + 1 ||
++		    step - Q6APM_PERIOD_US == f->last_adjustment)
++			goto bad;
++		f->last_adjustment = step - Q6APM_PERIOD_US;
++	}
++
++	if (f->cps) {
++		/* The low marker has V = 163. The high marker has invalid padding.
++		 * Repeated measurements and idle zeros are both legitimate.
++		 */
++		reason = "incomplete CPS word";
++		dma_rmb();
++		for (unsigned int i = 0; i < ARRAY_SIZE(*f->cps); i++) {
++			u32 sample = READ_ONCE(f->cps[slot][i]);
++
++			if ((sample & 0xffff) == (CPS_UNWRITTEN & 0xffff) || (sample >> 16) == 0xffff)
++				goto bad;
++		}
++	}
++
++	/* Avoid banking early arrivals as credit against later delays. */
++	if (f->stamp) {
++		s64 delta = (s64)(now - f->arrival) - Q6APM_PERIOD_NS;
++		s64 slack = Q6APM_PERIOD_NS / 2000; /* 500 ppm */
++
++		f->late = max_t(s64, 0, f->late + delta - slack);
++		f->early = max_t(s64, 0, f->early - delta - slack);
++		reason = "arrival drift";
++		if (max(f->early, f->late) >= 2 * Q6APM_PERIOD_NS)
++			goto bad;
++	}
++	f->arrival = now;
++	f->stamp = stamp;
++	f->deadline = now + 3 * Q6APM_PERIOD_NS - f->late;
++	f->pending[slot] = 0;
++	f->next = (slot + 1) % PZ13_PERIODS;
++	atomic_set(&graph->tx_data.hw_ptr, f->next);
++	goto notify;
++bad:
++	f->running = false;
++	pr_warn_ratelimited("PZ13 feedback: %s at slot %u, step %lld us, expected %u bytes\n",
++			    reason, slot, (long long)step, f->bytes);
++notify:
++	/* ASoC may be waiting for another reply on this same router worker. */
++	f->notify = true;
++	mod_delayed_work(system_wq, &f->work, 0);
++}
++
+ int q6apm_read(struct q6apm_graph *graph)
+ {
+ 	struct data_cmd_rd_sh_mem_ep_data_buffer_v2 *read_buffer;
+ 	struct audioreach_graph_data *port;
+ 	struct audio_buffer *ab;
+ 
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_pkt(sizeof(*read_buffer),
++	struct gpr_pkt *pkt __free(kfree) = NULL;
++
++	if (graph->feedback)
++		return feedback_read(graph);
++
++	pkt = audioreach_alloc_pkt(sizeof(*read_buffer),
+ 					DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
+ 					graph->tx_data.dsp_buf, graph->port->id, graph->shm_iid);
+ 	if (IS_ERR(pkt))
+@@ -616,10 +799,14 @@
+ 	case DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2:
+ 		if (!graph->ar_graph)
+ 			break;
++		if (graph->feedback) {
++			feedback_done(graph, data);
++			break;
++		}
+ 		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
+ 		mutex_lock(&graph->lock);
+ 		rd_done = data->payload;
+-		if (!graph->tx_data.buf) {
++		if (!graph->tx_data.buf || hdr->token >= graph->tx_data.num_periods) {
+ 			mutex_unlock(&graph->lock);
+ 			break;
+ 		}
+@@ -790,9 +977,13 @@
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+ 
++	if (graph->feedback)
++		gpr_free_port_sync(graph->port);
+ 	graph->ar_graph = NULL;
+ 	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
+-	gpr_free_port(graph->port);
++	if (!graph->feedback)
++		gpr_free_port(graph->port);
++	kfree(graph->feedback);
+ 	kfree(graph);
+ 
+ 	return 0;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -238,10 +238,95 @@
+ 	.fifo_size =            0,
+ };
+ 
++static void feedback_work(struct work_struct *work)
++{
++	struct q6apm_feedback *f = container_of(to_delayed_work(work),
++					       struct q6apm_feedback, work);
++	bool notify, running;
++	u64 now;
++
++	scoped_guard(mutex, &f->graph->lock) {
++		now = pz13_audio_ns();
++		if (f->running && now >= f->deadline) {
++			pr_warn_ratelimited("PZ13 feedback: timeout at slot %u\n", f->next);
++			f->running = false;
++			f->notify = true;
++		}
++		notify = f->notify;
++		f->notify = false;
++		running = f->running;
++		if (running)
++			schedule_delayed_work(&f->work, nsecs_to_jiffies(f->deadline - now) + 1);
++	}
++	if (!notify)
++		return;
++	if (running)
++		snd_pcm_period_elapsed(f->substream);
++	else
++		snd_pcm_stop_xrun(f->substream);
++}
++
++static int feedback_trigger(struct q6apm_dai_rtd *prtd, int cmd)
++{
++	struct q6apm_graph *graph = prtd->graph;
++	struct q6apm_feedback *f = graph->feedback;
++	int i;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		scoped_guard(mutex, &graph->lock) {
++			if (f->started || prtd->state != Q6APM_STREAM_RUNNING)
++				return -EPIPE;
++			f->started = true;
++			f->running = true;
++			f->deadline = pz13_audio_ns() + Q6APM_FEEDBACK_TIMEOUT;
++			schedule_delayed_work(&f->work, nsecs_to_jiffies(Q6APM_FEEDBACK_TIMEOUT));
++		}
++		for (i = 0; i < PZ13_PERIODS; i++)
++			if (q6apm_read(graph) < 0)
++				return -EPIPE;
++		return 0;
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_STOP: {
++		guard(mutex)(&graph->lock);
++		f->running = false;
++		f->notify = false;
++		prtd->state = Q6APM_STREAM_STOPPED;
++		return 0;
++	}
++	default:
++		return -EINVAL;
++	}
++}
++
++/* Only the application can release a completed slot for the next read. */
++static int feedback_ack(struct q6apm_dai_rtd *prtd, struct snd_pcm_runtime *runtime)
++{
++	snd_pcm_uframes_t ptr = READ_ONCE(runtime->control->appl_ptr);
++	snd_pcm_uframes_t frames = ptr - prtd->queue_ptr;
++
++	if (ptr < prtd->queue_ptr)
++		frames += runtime->boundary;
++	if (ptr >= runtime->boundary || frames > runtime->buffer_size)
++		return -EPIPE;
++	while (frames >= runtime->period_size) {
++		if (q6apm_read(prtd->graph) < 0)
++			return -EPIPE;
++		frames -= runtime->period_size;
++		prtd->queue_ptr += runtime->period_size;
++		if (prtd->queue_ptr >= runtime->boundary)
++			prtd->queue_ptr -= runtime->boundary;
++	}
++	return 0;
++}
++
+ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *priv)
+ {
+ 	struct q6apm_dai_rtd *prtd = priv;
+ 	struct snd_pcm_substream *substream = prtd->substream;
++
++	if (prtd->feedback)
++		return;
+ 
+ 	switch (opcode) {
+ 	case APM_CLIENT_EVENT_WATERMARK_EVENT:
+@@ -339,6 +424,29 @@
+ 	if (!prtd || !prtd->graph) {
+ 		dev_err(dev, "%s: private data null or audio client freed\n", __func__);
+ 		return -EINVAL;
++	}
++
++	if (prtd->feedback) {
++		struct q6apm_feedback *f = prtd->graph->feedback;
++
++		/* No second prepare while old writes can target the same DMA area. */
++		if (f->bytes)
++			return -EPIPE;
++		f->bytes = snd_pcm_lib_period_bytes(substream);
++		f->map = READ_ONCE(prtd->graph->info->mem_map_handle);
++		f->base = prtd->phys;
++		if (!f->map || f->bytes != pz13_feedback_frames(prtd->feedback) * 8 ||
++		    prtd->periods != PZ13_PERIODS || prtd->pcm_size != f->bytes * PZ13_PERIODS ||
++		    prtd->pcm_size > runtime->dma_bytes)
++			return -EINVAL;
++		if (prtd->feedback->rate == 24000) {
++			if (f->bytes != sizeof(*f->cps) || !runtime->dma_area ||
++			    runtime->dma_area != substream->dma_buffer.area ||
++			    prtd->pcm_size > substream->dma_buffer.bytes ||
++			    !IS_ALIGNED((unsigned long)runtime->dma_area, sizeof(u32)))
++				return -EINVAL;
++			f->cps = (void *)runtime->dma_area;
++		}
+ 	}
+ 
+ 	cfg.direction = substream->stream;
+@@ -407,7 +515,7 @@
+ 		dev_err(dev, "Failed to Start Graph %d\n", ret);
+ 		return ret;
+ 	}
+-	if (!q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
++	if (!prtd->feedback && !q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+ 		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+ 			int i;
+ 			/* Queue the buffers for Capture ONLY after graph is started */
+@@ -427,6 +535,9 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 	int i, ret = 0, avail_periods;
++
++	if (prtd->feedback)
++		return feedback_ack(prtd, runtime);
+ 
+ 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph))
+ 		return 0;
+@@ -452,6 +563,9 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 	int ret = 0;
++
++	if (prtd->feedback)
++		return feedback_trigger(prtd, cmd);
+ 
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+@@ -541,7 +655,21 @@
+ 			goto err;
+ 		}
+ 
++		if (info->feedback_quarantined) {
++			ret = -EIO;
++			goto err;
++		}
++		prtd->graph->feedback = kzalloc_obj(*prtd->graph->feedback);
++		if (!prtd->graph->feedback) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		BUILD_BUG_ON(ARRAY_SIZE(prtd->graph->feedback->pending) != PZ13_PERIODS);
++		prtd->graph->feedback->graph = prtd->graph;
++		prtd->graph->feedback->substream = substream;
++		INIT_DELAYED_WORK(&prtd->graph->feedback->work, feedback_work);
+ 		prtd->feedback = p;
++		hw->info &= ~(SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME);
+ 		step = pz13_feedback_frames(p);
+ 		bytes = step * 2 * sizeof(u32);
+ 		hw->formats = SNDRV_PCM_FMTBIT_S32_LE;
+@@ -618,11 +746,22 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 
++	if (prtd->feedback) {
++		struct q6apm_feedback *f = prtd->graph->feedback;
++
++		scoped_guard(mutex, &prtd->graph->lock) {
++			f->running = false;
++			f->notify = false;
++		}
++		cancel_delayed_work_sync(&f->work);
++	}
+ 	if (prtd->state) {
+ 		/* only stop graph that is started */
+-		q6apm_graph_stop(prtd->graph);
++		if (q6apm_graph_stop(prtd->graph) && prtd->feedback)
++			prtd->graph->info->feedback_quarantined = true;
++	}
++	if (prtd->state || prtd->feedback)
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+-	}
+ 
+ 	q6apm_graph_close(prtd->graph);
+ 	prtd->graph = NULL;
+@@ -659,6 +798,8 @@
+ 		return ptr;
+ 	}
+ 	ptr = q6apm_get_hw_pointer(prtd->graph, substream->stream) * runtime->period_size;
++	if (prtd->feedback)
++		return ptr;
+ 	if (ptr)
+ 		return ptr - 1;
+ 

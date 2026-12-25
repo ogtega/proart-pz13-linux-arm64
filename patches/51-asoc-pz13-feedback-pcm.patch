@@ -1,0 +1,399 @@
+Subject: [RFC PATCH] ASoC: qcom: constrain the PZ13 packed feedback PCMs
+
+The two capture graphs use different DMAs and rates. Keep both at 20 ms
+by default. PZ13_FEEDBACK_5MS selects 5 ms in a separate diagnostic
+build for both streams. Preserve the original sample words. Check the
+DPCM route before SoundWire startup, at FE open and before BE params.
+Do not rewrite feedback to the normal 48 kHz device rate. Use
+MultiMedia7 for VI to leave the two voice capture graphs alone.
+
+Review only, outside the kernel series. Requires separate diagnostic
+links, capture graphs and SoundWire support. Does not implement
+speaker protection, validate the measurements or enable a route.
+SPDX-License-Identifier: GPL-2.0
+Original drivers Copyright (c) 2020, 2021, 2023, Linaro Limited
+---
+diff --git a/sound/soc/qcom/pz13-feedback-period.h b/sound/soc/qcom/pz13-feedback-period.h
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/qcom/pz13-feedback-period.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __QCOM_PZ13_FEEDBACK_PERIOD_H
++#define __QCOM_PZ13_FEEDBACK_PERIOD_H
++
++#define PZ13_PERIODS 8
++#ifdef PZ13_FEEDBACK_5MS
++#define PZ13_PERIOD_MS 5
++#else
++#define PZ13_PERIOD_MS 20
++#endif
++#endif
+diff --git a/sound/soc/qcom/pz13-feedback.h b/sound/soc/qcom/pz13-feedback.h
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/qcom/pz13-feedback.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __QCOM_PZ13_FEEDBACK_H
++#define __QCOM_PZ13_FEEDBACK_H
++
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
++#include <linux/capability.h>
++#include <linux/of.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include "pz13-feedback-period.h"
++
++/* Only the two packed, capture-only streams in the diagnostic topology. */
++struct pz13_feedback {
++	unsigned int fe, be, rate;
++	unsigned int source, sink;
++};
++
++static inline const struct pz13_feedback *pz13_feedback_port(int id)
++{
++	static const struct pz13_feedback vi = { 6, WSA_CODEC_DMA_TX_0, 8000, 0x6111, 0x6100 };
++	static const struct pz13_feedback cps = { 7, WSA_CODEC_DMA_TX_2, 24000, 0x60f1, 0x60e0 };
++
++	if (!of_machine_is_compatible("asus,proart-pz13"))
++		return NULL;
++	switch (id) {
++	case WSA_CODEC_DMA_TX_0:
++		return &vi;
++	case WSA_CODEC_DMA_TX_2:
++		return &cps;
++	default:
++		return NULL;
++	}
++}
++
++/* Called with the DPCM mutex held. A sensor cannot share its PCM or DMA. */
++static inline int pz13_feedback_route(struct snd_soc_pcm_runtime *be,
++				     const struct pz13_feedback *p)
++{
++	const int dir = SNDRV_PCM_STREAM_CAPTURE;
++	struct snd_soc_dai_driver *dai;
++	struct snd_soc_pcm_stream *caps;
++	struct snd_soc_dpcm *link;
++
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	if (!list_is_singular(&be->dpcm[dir].fe_clients) || be->dai_link->num_cpus != 1)
++		return -EINVAL;
++
++	link = list_first_entry(&be->dpcm[dir].fe_clients, struct snd_soc_dpcm, list_fe);
++	if (!list_is_singular(&link->fe->dpcm[dir].be_clients) ||
++	    link->fe->dai_link->num_cpus != 1)
++		return -EINVAL;
++
++	dai = snd_soc_rtd_to_cpu(link->fe, 0)->driver;
++	caps = &dai->capture;
++	if (dai->id != p->fe || dai->playback.channels_max ||
++	    caps->formats != SNDRV_PCM_FMTBIT_S32_LE ||
++	    caps->rate_min != p->rate || caps->rate_max != p->rate ||
++	    caps->channels_min != 2 || caps->channels_max != 2)
++		return -EINVAL;
++
++	return 0;
++}
++
++static inline unsigned int pz13_feedback_frames(const struct pz13_feedback *p)
++{
++	return p->rate / 1000 * PZ13_PERIOD_MS;
++}
++
++static inline int pz13_feedback_params(const struct pz13_feedback *p,
++				       struct snd_pcm_hw_params *params)
++{
++	unsigned int frames = pz13_feedback_frames(p);
++	unsigned int bytes = frames * 2 * sizeof(u32);
++
++	if (params_format(params) != SNDRV_PCM_FORMAT_S32_LE ||
++	    params_rate(params) != p->rate || params_channels(params) != 2 ||
++	    params_period_size(params) != frames || params_period_bytes(params) != bytes ||
++	    params_periods(params) != PZ13_PERIODS ||
++	    params_buffer_bytes(params) != PZ13_PERIODS * bytes)
++		return -EINVAL;
++
++	return 0;
++}
++#endif
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -21,6 +21,7 @@
+ #include <asm/div64.h>
+ #include <asm/dma.h>
+ #include "q6apm.h"
++#include "../pz13-feedback.h"
+ 
+ #define DRV_NAME "q6apm-dai"
+ #define POS_BUFFER_BYTES	4096
+@@ -96,6 +97,7 @@ struct q6apm_dai_rtd {
+ 	struct q6apm_graph *graph;
+ 	spinlock_t lock;
+ 	bool notify_on_drain;
++	const struct pz13_feedback *feedback;
+ };
+ 
+ struct q6apm_dai_data {
+@@ -482,9 +484,26 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 	struct device *dev = component->dev;
+ 	struct q6apm_dai_data *pdata;
+ 	struct q6apm_dai_rtd *prtd;
++	struct q6apm *apm = dev_get_drvdata(dev->parent);
++	const struct pz13_feedback *p = NULL;
++	struct snd_soc_dpcm *link;
++	unsigned int step = 480;
+ 	int graph_id, ret;
+ 
+ 	graph_id = cpu_dai->driver->id;
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++		for_each_dpcm_be(soc_prtd, SNDRV_PCM_STREAM_CAPTURE, link) {
++			p = pz13_feedback_port(snd_soc_rtd_to_cpu(link->be, 0)->id);
++			if (!p)
++				continue;
++			if (apm->feedback_routing)
++				return -EBUSY;
++			ret = pz13_feedback_route(link->be, p);
++			if (ret)
++				return ret;
++			break;
++		}
++	}
+ 
+ 	pdata = snd_soc_component_get_drvdata(component);
+ 	if (!pdata) {
+@@ -510,6 +529,30 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+ 		runtime->hw = q6apm_dai_hardware_capture;
+ 
++	if (p) {
++		struct audioreach_graph_info *info = prtd->graph->info;
++		struct snd_pcm_hardware *hw = &runtime->hw;
++		unsigned int bytes;
++
++		if (info->src_mod_inst_id != p->source || info->dst_mod_inst_id != p->sink ||
++		    info->src_mod_op_port_id != 1 || info->dst_mod_ip_port_id != 2 ||
++		    prtd->graph->shm_iid != p->sink + 4 || info->is_push_pull_mode) {
++			ret = -EINVAL;
++			goto err;
++		}
++
++		prtd->feedback = p;
++		step = pz13_feedback_frames(p);
++		bytes = step * 2 * sizeof(u32);
++		hw->formats = SNDRV_PCM_FMTBIT_S32_LE;
++		hw->rates = snd_pcm_rate_to_rate_bit(p->rate);
++		hw->rate_min = hw->rate_max = p->rate;
++		hw->channels_min = hw->channels_max = 2;
++		hw->period_bytes_min = hw->period_bytes_max = bytes;
++		hw->periods_min = hw->periods_max = PZ13_PERIODS;
++		hw->buffer_bytes_max = PZ13_PERIODS * bytes;
++	}
++
+ 	/* Ensure that buffer size is a multiple of period size */
+ 	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+ 	if (ret < 0) {
+@@ -529,14 +572,14 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 		}
+ 	}
+ 
+-	/* setup 10ms latency to accommodate DSP restrictions */
+-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
++	/* The step is in frames, including on the two feedback PCMs. */
++	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, step);
+ 	if (ret < 0) {
+ 		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
+ 		goto err;
+ 	}
+ 
+-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
++	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, step);
+ 	if (ret < 0) {
+ 		dev_err(dev, "constraint for buffer bytes step ret = %d\n", ret);
+ 		goto err;
+@@ -562,6 +605,8 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 
+ 	return 0;
+ err:
++	if (!IS_ERR(prtd->graph))
++		q6apm_graph_close(prtd->graph);
+ 	kfree(prtd);
+ 
+ 	return ret;
+@@ -627,10 +672,18 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 
++	if (prtd->feedback && pz13_feedback_params(prtd->feedback, params))
++		return -EINVAL;
++
+ 	prtd->pcm_size = params_buffer_bytes(params);
+ 	prtd->periods = params_periods(params);
+ 
+ 	switch (params_format(params)) {
++	case SNDRV_PCM_FORMAT_S32_LE:
++		if (!prtd->feedback)
++			return -EINVAL;
++		prtd->bits_per_sample = 32;
++		break;
+ 	case SNDRV_PCM_FORMAT_S16_LE:
+ 		prtd->bits_per_sample = 16;
+ 		break;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+index 8e0e6e6f3..d8c28b59a 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -523,7 +523,7 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
+ 	struct q6apm_lpass_dai_data *dai_data;
+ 	struct snd_soc_dai_driver *dais;
+ 	struct device *dev = &pdev->dev;
+-	int num_dais;
++	int num_dais, i;
+ 	int ret;
+ 
+ 	dai_data = devm_kzalloc(dev, sizeof(*dai_data), GFP_KERNEL);
+@@ -545,6 +545,15 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
+ 	cfg.q6hdmi_ops = &q6hdmi_ops;
+ 	cfg.q6tdm_ops = &q6tdm_ops;
+ 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
++	if (of_machine_is_compatible("asus,proart-pz13")) {
++		/* The common port table is shared with other DAI drivers. */
++		dais = devm_kmemdup(dev, dais, array_size(num_dais, sizeof(*dais)), GFP_KERNEL);
++		if (!dais)
++			return -ENOMEM;
++		for (i = 0; i < num_dais; i++)
++			if (dais[i].id == WSA_CODEC_DMA_TX_2)
++				dais[i].capture.rates |= SNDRV_PCM_RATE_24000;
++	}
+ 
+ 	return devm_snd_soc_register_component(dev, &q6apm_lpass_dai_component, dais, num_dais);
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index 9092359cc..e5f6c4309 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -64,6 +64,7 @@ struct q6apm {
+ 
+ 	struct list_head widget_list;
+ 	struct idr graph_idr;
++	bool feedback_routing; /* serialized by the card PCM mutex */
+ 	struct idr graph_info_idr;
+ 	struct idr sub_graphs_idr;
+ 	struct idr containers_idr;
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index faafbc5c0..630ff5f68 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -14,6 +14,7 @@
+ #include <linux/kernel.h>
+ #include <linux/wait.h>
+ #include "q6apm.h"
++#include "../pz13-feedback.h"
+ #include "audioreach.h"
+ 
+ struct snd_ar_control {
+@@ -1275,13 +1276,40 @@ static int audioreach_put_audio_mixer(struct snd_kcontrol *kcontrol,
+ 	const struct snd_ar_control *dapm_scontrol = dw->dobj.private;
+ 	const struct snd_ar_control *scontrol = mc->dobj.private;
+ 	struct q6apm *data = dev_get_drvdata(c->dev);
++	const struct pz13_feedback *p = pz13_feedback_port(scontrol->graph_id);
++	bool connect = !!ucontrol->value.integer.value[0];
++	int ret;
+ 
+-	if (ucontrol->value.integer.value[0]) {
+-		audioreach_connect_sub_graphs(data, scontrol, dapm_scontrol, true);
+-		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, NULL);
+-	} else {
+-		audioreach_connect_sub_graphs(data, scontrol, dapm_scontrol, false);
+-		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 0, NULL);
++	if (p) {
++		if (!capable(CAP_SYS_RAWIO))
++			return -EPERM;
++		if (dapm_scontrol->graph_id != p->fe ||
++		    dapm_scontrol->module_instance_id != p->sink ||
++		    scontrol->module_instance_id != p->source)
++			return -EINVAL;
++
++		/* DAPM can reroute an open PCM without another FE startup. */
++		guard(mutex)(&c->card->pcm_mutex);
++		guard(mutex)(&data->lock);
++		if (!idr_find(&data->graph_info_idr, p->fe))
++			return -ENODEV;
++		if (data->feedback_routing || idr_find(&data->graph_idr, p->fe) ||
++		    idr_find(&data->graph_idr, p->be))
++			return -EBUSY;
++		data->feedback_routing = true;
++	}
++
++	/* The DAPM update can take pcm_mutex itself. */
++	audioreach_connect_sub_graphs(data, scontrol, dapm_scontrol, connect);
++	ret = snd_soc_dapm_mixer_update_power(dapm, kcontrol, connect, NULL);
++	if (p) {
++		guard(mutex)(&c->card->pcm_mutex);
++		if (ret <= 0) {
++			audioreach_connect_sub_graphs(data, scontrol, dapm_scontrol, false);
++			ret = ret ?: -ENODEV;
++		}
++		data->feedback_routing = false;
++		return ret;
+ 	}
+ 	return 0;
+ }
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index c81df41ac..497fb3edb 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -14,6 +14,7 @@
+ #include "qdsp6/q6afe.h"
+ #include "qdsp6/q6dsp-common.h"
+ #include "sdw.h"
++#include "pz13-feedback.h"
+ 
+ struct x1e80100_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+@@ -76,6 +77,15 @@ static int x1e80100_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 						      SNDRV_PCM_HW_PARAM_RATE);
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 							  SNDRV_PCM_HW_PARAM_CHANNELS);
++	const struct pz13_feedback *p = pz13_feedback_port(cpu_dai->id);
++	int ret;
++
++	if (p) {
++		ret = pz13_feedback_route(rtd, p);
++		if (ret)
++			return ret;
++		return pz13_feedback_params(p, params);
++	}
+ 
+ 	rate->min = rate->max = 48000;
+ 	switch (cpu_dai->id) {
+@@ -157,8 +167,25 @@ static int x1e80100_snd_hw_free(struct snd_pcm_substream *substream)
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static int x1e80100_snd_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	const struct pz13_feedback *p = pz13_feedback_port(snd_soc_rtd_to_cpu(rtd, 0)->id);
++	int ret;
++
++	if (p) {
++		if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
++			return -EINVAL;
++		ret = pz13_feedback_route(rtd, p);
++		if (ret)
++			return ret;
++	}
++
++	return qcom_snd_sdw_startup(substream);
++}
++
+ static const struct snd_soc_ops x1e80100_be_ops = {
+-	.startup = qcom_snd_sdw_startup,
++	.startup = x1e80100_snd_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,

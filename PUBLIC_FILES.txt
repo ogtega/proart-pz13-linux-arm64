@@ -31,11 +31,17 @@ patches/38-dwc3-qcom-reprobe-utmi-on-late-dp-only.patch
 patches/40-adreno-resume-pm-before-scheduler.patch
 patches/41-ath12k-freezable-aux-wq.patch
 patches/41-dts-hamoa-usb-1-ss0-aggre-noc-clocks.patch
+patches/51-asoc-pz13-feedback-pcm.patch
+patches/52-asoc-pz13-feedback-replies.patch
+patches/56-asoc-pz13-feedback-commands.patch
 patches/README.md
 scripts/check-public-tree.py
 scripts/speaker_cps.py
 scripts/speaker_thermal.py
 scripts/speaker_travel.py
+tests/test_feedback.py
+tests/test_feedback_commands.py
+tests/test_feedback_replies.py
 tests/test_peak.c
 tests/test_public_tree.py
 tests/test_speaker_cps.py

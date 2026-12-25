@@ -1,0 +1,372 @@
+Subject: [RFC PATCH] ASoC: qcom: check both ends of PZ13 feedback graph commands
+
+Diagnostic increment to the two packed capture graphs in 51 and 52.
+Tag the graph pair on validated mixer selection. Match lifecycle
+replies independently of PCM data and the ordinary command waiter.
+Keep uncertain sessions out of later diagnostic use. Allow teardown
+of a confirmed owner even if the other endpoint failed.
+
+Offline only. Requires firmware token and address confirmation.
+Does not supervise playback or prove physical shutdown. Excluded
+from the aggregate.
+SPDX-License-Identifier: GPL-2.0
+Original drivers Copyright (c) 2020, 2021, Linaro Limited
+---
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -879,9 +879,9 @@
+ 	struct list_head node;
+ };
+ 
+ struct audioreach_graph_info {
+-	bool feedback_quarantined;
++	bool feedback_path;
+ 	int id;
+ 	uint32_t mem_map_handle;
+ 	uint32_t pos_buf_mem_map_handle;
+ 	uint32_t num_sub_graphs;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -63,8 +63,10 @@
+ 	uint32_t state;
+ 
+ 	struct list_head widget_list;
+ 	struct idr graph_idr;
++	atomic64_t feedback_command;
++	bool feedback_failed;
+ 	bool feedback_routing; /* serialized by the card PCM mutex */
+ 	struct idr graph_info_idr;
+ 	struct idr sub_graphs_idr;
+ 	struct idr containers_idr;
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -1280,8 +1280,10 @@
+ 	bool connect = !!ucontrol->value.integer.value[0];
+ 	int ret;
+ 
+ 	if (p) {
++		struct audioreach_graph_info *fe, *be;
++
+ 		if (!capable(CAP_SYS_RAWIO))
+ 			return -EPERM;
+ 		if (dapm_scontrol->graph_id != p->fe ||
+ 		    dapm_scontrol->module_instance_id != p->sink ||
+@@ -1290,13 +1292,20 @@
+ 
+ 		/* DAPM can reroute an open PCM without another FE startup. */
+ 		guard(mutex)(&c->card->pcm_mutex);
+ 		guard(mutex)(&data->lock);
+-		if (!idr_find(&data->graph_info_idr, p->fe))
++		fe = idr_find(&data->graph_info_idr, p->fe);
++		be = idr_find(&data->graph_info_idr, p->be);
++		if (!fe || !be)
+ 			return -ENODEV;
++		if (connect && data->feedback_failed)
++			return -EIO;
+ 		if (data->feedback_routing || idr_find(&data->graph_idr, p->fe) ||
+ 		    idr_find(&data->graph_idr, p->be))
+ 			return -EBUSY;
++		/* The FE number alone can also identify a normal microphone. */
++		fe->feedback_path = true;
++		be->feedback_path = true;
+ 		data->feedback_routing = true;
+ 	}
+ 
+ 	/* The DAPM update can take pcm_mutex itself. */
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -628,8 +628,13 @@
+ 		ret = PTR_ERR(prtd->graph);
+ 		goto err;
+ 	}
+ 
++	if (prtd->graph->info->feedback_path && !p) {
++		ret = -ENOLINK;
++		goto err;
++	}
++
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+ 		runtime->hw = q6apm_dai_hardware_playback;
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+ 		runtime->hw = q6apm_dai_hardware_capture;
+@@ -638,19 +643,16 @@
+ 		struct audioreach_graph_info *info = prtd->graph->info;
+ 		struct snd_pcm_hardware *hw = &runtime->hw;
+ 		unsigned int bytes;
+ 
+-		if (info->src_mod_inst_id != p->source || info->dst_mod_inst_id != p->sink ||
++		if (!info->feedback_path || info->src_mod_inst_id != p->source ||
++		    info->dst_mod_inst_id != p->sink ||
+ 		    info->src_mod_op_port_id != 1 || info->dst_mod_ip_port_id != 2 ||
+ 		    prtd->graph->shm_iid != p->sink + 4 || info->is_push_pull_mode) {
+ 			ret = -EINVAL;
+ 			goto err;
+ 		}
+ 
+-		if (info->feedback_quarantined) {
+-			ret = -EIO;
+-			goto err;
+-		}
+ 		prtd->graph->feedback = kzalloc_obj(*prtd->graph->feedback);
+ 		if (!prtd->graph->feedback) {
+ 			ret = -ENOMEM;
+ 			goto err;
+@@ -745,13 +747,10 @@
+ 			f->notify = false;
+ 		}
+ 		cancel_delayed_work_sync(&f->work);
+ 	}
+-	if (prtd->state) {
+-		/* only stop graph that is started */
+-		if (q6apm_graph_stop(prtd->graph) && prtd->feedback)
+-			prtd->graph->info->feedback_quarantined = true;
+-	}
++	if (prtd->state)
++		q6apm_graph_stop(prtd->graph);
+ 	if (prtd->state || prtd->feedback)
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 
+ 	q6apm_graph_close(prtd->graph);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -40,24 +40,103 @@
+ 	return audioreach_send_cmd_sync(&gdev->dev, gdev, &apm->result, &apm->lock,
+ 					NULL, &apm->wait, pkt, rsp_opcode);
+ }
+ 
++/* APM graph commands normally use zero. Map commands use bits 0..16. */
++#define FEEDBACK_GRAPH_TAG BIT(30)
++enum { FB_IDLE, FB_OK, FB_REFUSED };
++static atomic64_t feedback_seq = ATOMIC64_INIT(0);
++
++static u64 feedback_key(u32 opcode, u32 token)
++{
++	return (u64)opcode << 32 | token;
++}
++
++static void feedback_graph_reply(struct q6apm *apm, const struct gpr_resp_pkt *data)
++{
++	const struct gpr_hdr *hdr = &data->hdr;
++	struct gpr_ibasic_rsp_result_t result;
++	u64 key, state;
++
++	if (hdr->opcode != GPR_BASIC_RSP_RESULT || !data->payload ||
++	    data->payload_size != sizeof(result) ||
++	    hdr->src_domain != audioreach_gpr_dest_domain(apm->gdev) ||
++	    hdr->dest_domain != GPR_DOMAIN_ID_APPS ||
++	    hdr->src_port != APM_MODULE_INSTANCE_ID || hdr->dest_port != GPR_APM_MODULE_IID)
++		return;
++	memcpy(&result, data->payload, sizeof(result));
++	key = feedback_key(result.opcode, hdr->token);
++	state = result.status ? FB_REFUSED : FB_OK;
++	if (atomic64_cmpxchg(&apm->feedback_command, key, state) == key)
++		wake_up(&apm->wait);
++}
++
++static int feedback_send_graph(struct q6apm *apm, struct gpr_pkt *pkt)
++{
++	u32 op = pkt->hdr.opcode;
++	bool cleanup = op == APM_CMD_GRAPH_STOP || op == APM_CMD_GRAPH_CLOSE;
++	u64 seq, key, state;
++	int ret;
++
++	guard(mutex)(&apm->lock);
++	if (apm->feedback_failed && !cleanup)
++		return -EIO;
++
++	seq = atomic64_inc_return(&feedback_seq);
++	/* This rejected request consumes a token. Leave four STOP/CLOSE pairs. */
++	if (seq >= FEEDBACK_GRAPH_TAG || (!cleanup && seq >= FEEDBACK_GRAPH_TAG - 1 - 8)) {
++		WRITE_ONCE(apm->feedback_failed, true);
++		return -EOVERFLOW;
++	}
++	pkt->hdr.token = FEEDBACK_GRAPH_TAG | seq;
++	key = feedback_key(op, pkt->hdr.token);
++	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(apm->gdev);
++	atomic64_set(&apm->feedback_command, key);
++	ret = gpr_send_pkt(apm->gdev, pkt);
++	if (ret >= 0 && ret != pkt->hdr.pkt_size)
++		ret = -EIO;
++	if (ret >= 0 && !wait_event_timeout(apm->wait,
++			atomic64_read(&apm->feedback_command) != key, 5 * HZ))
++		ret = -ETIMEDOUT;
++	state = atomic64_xchg(&apm->feedback_command, FB_IDLE);
++	if (ret < 0 || (cleanup && state != FB_OK))
++		WRITE_ONCE(apm->feedback_failed, true);
++	if (ret < 0)
++		return ret;
++	return state == FB_OK ? 0 : -EREMOTEIO;
++}
++
++static void q6apm_drop_graph(struct audioreach_graph *graph)
++{
++	struct q6apm *apm = graph->apm;
++
++	mutex_lock(&apm->lock);
++	idr_remove(&apm->graph_idr, graph->id);
++	mutex_unlock(&apm->lock);
++	kfree(graph->graph);
++	kfree(graph);
++}
++
+ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+ {
+ 	struct audioreach_graph_info *info;
+ 	struct audioreach_graph *graph;
+-	int id;
++	int id, ret;
+ 
+ 	mutex_lock(&apm->lock);
++	info = idr_find(&apm->graph_info_idr, graph_id);
+ 	graph = idr_find(&apm->graph_idr, graph_id);
++	if (info && info->feedback_path && (apm->feedback_failed || graph)) {
++		ret = apm->feedback_failed ? -EIO : -EBUSY;
++		mutex_unlock(&apm->lock);
++		return ERR_PTR(ret);
++	}
+ 	mutex_unlock(&apm->lock);
+ 
+ 	if (graph) {
+ 		kref_get(&graph->refcount);
+ 		return graph;
+ 	}
+-
+-	info = idr_find(&apm->graph_info_idr, graph_id);
+ 
+ 	if (!info)
+ 		return ERR_PTR(-ENODEV);
+ 
+@@ -89,9 +168,18 @@
+ 	mutex_unlock(&apm->lock);
+ 
+ 	kref_init(&graph->refcount);
+ 
+-	q6apm_send_cmd_sync(apm, graph->graph, 0);
++	if (info->feedback_path) {
++		ret = feedback_send_graph(apm, graph->graph);
++		if (ret) {
++			/* No confirmed owner. Do not CLOSE a rejected OPEN. */
++			q6apm_drop_graph(graph);
++			return ERR_PTR(ret);
++		}
++	} else {
++		q6apm_send_cmd_sync(apm, graph->graph, 0);
++	}
+ 
+ 	return graph;
+ }
+ 
+@@ -105,10 +193,16 @@
+ 	struct q6apm *apm = graph->apm;
+ 	int i = 0, payload_size = APM_GRAPH_MGMT_PSIZE(mgmt_cmd, num_sub_graphs);
+ 
+ 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(payload_size, opcode, 0);
+-	if (IS_ERR(pkt))
++	if (IS_ERR(pkt)) {
++		if (info->feedback_path && (opcode == APM_CMD_GRAPH_STOP ||
++					    opcode == APM_CMD_GRAPH_CLOSE)) {
++			guard(mutex)(&apm->lock);
++			WRITE_ONCE(apm->feedback_failed, true);
++		}
+ 		return PTR_ERR(pkt);
++	}
+ 
+ 	mgmt_cmd = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+ 
+ 	mgmt_cmd->num_sub_graphs = num_sub_graphs;
+@@ -120,27 +214,21 @@
+ 
+ 	list_for_each_entry(sg, &info->sg_list, node)
+ 		mgmt_cmd->sub_graph_id_list[i++] = sg->sub_graph_id;
+ 
++	if (info->feedback_path)
++		return feedback_send_graph(apm, pkt);
++
+ 	return q6apm_send_cmd_sync(apm, pkt, 0);
+ }
+ 
+ static void q6apm_put_audioreach_graph(struct kref *ref)
+ {
+-	struct audioreach_graph *graph;
+-	struct q6apm *apm;
+-
+-	graph = container_of(ref, struct audioreach_graph, refcount);
+-	apm = graph->apm;
+-
+-	audioreach_graph_mgmt_cmd(graph, APM_CMD_GRAPH_CLOSE);
+-
+-	mutex_lock(&apm->lock);
+-	graph = idr_remove(&apm->graph_idr, graph->id);
+-	mutex_unlock(&apm->lock);
+-
+-	kfree(graph->graph);
+-	kfree(graph);
++	struct audioreach_graph *graph = container_of(ref, struct audioreach_graph, refcount);
++
++	if (audioreach_graph_mgmt_cmd(graph, APM_CMD_GRAPH_CLOSE) && graph->info->feedback_path)
++		dev_err(graph->apm->dev, "Feedback graph %u close unconfirmed\n", graph->id);
++	q6apm_drop_graph(graph);
+ }
+ 
+ 
+ static int q6apm_get_apm_state(struct q6apm *apm)
+@@ -526,9 +614,10 @@
+ 	int ret;
+ 
+ 	guard(mutex)(&graph->lock);
+ 	slot = tx->dsp_buf;
+-	if (!f->running || !tx->buf || tx->num_periods != PZ13_PERIODS ||
++	if (READ_ONCE(graph->apm->feedback_failed) || !f->running || !tx->buf ||
++	    tx->num_periods != PZ13_PERIODS ||
+ 	    slot >= PZ13_PERIODS || f->pending[slot] || !f->map ||
+ 	    pz13_audio_ns() >= f->deadline ||
+ 	    READ_ONCE(graph->info->mem_map_handle) != f->map)
+ 		goto fail;
+@@ -578,8 +667,12 @@
+ 		return;
+ 
+ 	slot = f->next;
+ 	now = pz13_audio_ns();
++	if (READ_ONCE(graph->apm->feedback_failed)) {
++		reason = "graph failure";
++		goto bad;
++	}
+ 	if (!graph->tx_data.buf || graph->tx_data.num_periods != PZ13_PERIODS ||
+ 	    slot >= PZ13_PERIODS)
+ 		goto bad;
+ 	reason = "empty slot";
+@@ -954,10 +1047,14 @@
+ 	int ret;
+ 
+ 	if (ar_graph->start_count == 0) {
+ 		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_START);
+-		if (ret)
++		if (ret) {
++			/* A lost reply can leave a started graph with no counted user. */
++			if (ar_graph->info->feedback_path && ret != -EREMOTEIO)
++				audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
+ 			return ret;
++		}
+ 	}
+ 
+ 	ar_graph->start_count++;
+ 
+@@ -1072,8 +1169,13 @@
+ 	struct device *dev = &gdev->dev;
+ 	struct gpr_ibasic_rsp_result_t *result;
+ 	const struct gpr_hdr *hdr = &data->hdr;
+ 	int graph_id, is_pos_buf;
++
++	if (hdr->token & FEEDBACK_GRAPH_TAG) {
++		feedback_graph_reply(apm, data);
++		return 0;
++	}
+ 
+ 	result = data->payload;
+ 
+ 	switch (hdr->opcode) {

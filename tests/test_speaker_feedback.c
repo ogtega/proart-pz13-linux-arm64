@@ -207,10 +207,30 @@ static void short_replay(void)
 		}
 		assert(observe_for_replay(&f, now, vi, sizeof(vi), now-100, cps, sizeof(cps),
 					  now, 0, &expected) == WAIT);
+		for (int i = 0; i < 4; i++) {
+			struct dsp_short part;
+			assert(short_dsp_inputs(&pairs[i], 0, &part));
+			assert(!memcmp(expected.vi + 80*i, part.vi, sizeof(part.vi)));
+			assert(!memcmp(expected.cps + 240*i, part.cps, sizeof(part.cps)));
+		}
 		assert(replay_short_pairs(&other, &next, pairs, 4, 0, &out) == WAIT);
 		assert(!memcmp(&expected, &out, sizeof(out)) && !other.credit);
 	}
 	assert(next == 148 && other.released && permit(&other, now) == STOP);
+	struct dsp_short part, zero = {0};
+	assert(!short_dsp_inputs(pairs, 0, NULL));
+	for (int bad = 0; bad < 7; bad++) {
+		struct short_pair p = pairs[3];
+		if (bad == 2) p.vi_bytes--;
+		if (bad == 3) p.cps.bytes--;
+		if (bad == 4) c[3][239] = 0;
+		if (bad >= 5) v[3][159] = bad == 5 ? INT16_MAX : INT16_MIN;
+		memset(&part, 0xff, sizeof(part));
+		assert(!short_dsp_inputs(bad ? &p : NULL, bad == 1, &part));
+		assert(!memcmp(&part, &zero, sizeof(part)));
+		c[3][239] = cps[959];
+		v[3][159] = vi[639];
+	}
 	for (int bad = 0; bad < 10; bad++) {
 		struct short_pair saved = pairs[2];
 		begin(&other, now-20000);

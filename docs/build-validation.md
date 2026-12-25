@@ -245,3 +245,67 @@ the PCMs. The standalone feedback test passed under address and
 undefined behavior sanitizers on the Mac and alongside the split
 renderer test on ARM64. There was no installation or change to the
 desktop EQ, amplifier gain or protection settings.
+
+## Speaker feedback timing across sleep
+
+**December 25, 2026.** After a 5 h 26 min suspend on a separate desktop
+kernel, both 5 ms sensor streams accepted 3,106 blocks. The next supply
+reply missed its deadline. The two host arrival spans exceeded the DSP
+intervals by 9.94 and 10.01 ms. Clock synchronization had resumed
+shortly beforehand. This timing is consistent with clock correction,
+but the log lacks an independent raw clock measurement.
+
+[Review 52](../patches/52-asoc-pz13-feedback-replies.patch) now times
+submission, completion and timeout checks with raw elapsed time plus
+the suspend offset. The [Linux timekeeping guide](https://docs.kernel.org/core-api/timekeeping.html)
+describes why raw time excludes frequency adjustments. Adding the suspend
+offset makes a pre-sleep reply expire across sleep. The drift and
+freshness limits are unchanged. Review 56 follows the same clock.
+
+The [host replay](../tests/test_feedback_replies.py) covers both 5 ms
+and 20 ms periods, both sensor inputs, positive and negative clock
+correction and an outstanding reply across five simulated hours asleep.
+It passed with Clang. In a separate 5 ms replay, applying a correction
+of one twelfth second per second for 25 arrivals tripped the original
+guard despite regular data delivery. The revised clock accepted all
+25 and rejected a stale reply after simulated sleep. These tests do
+not establish the cause of the original hardware fault. The public
+build series is unchanged.
+
+A separate private build (`wake1`) combined the clock change with two
+desktop fixes. The original driver generated a noise burst on every open
+to start a pilot signal in the DSP. The new driver uses the start of
+actual playback at the existing low ceiling. It still requires a settled
+pilot on both speakers before raising the level. The original supervisor
+polled at five-second intervals and imposed a 65 s wait on every restart.
+The revised supervisor can reopen an idle transport after two missed
+one-second checks. It keeps the EQ node connected to clients and waits
+for the driver after a sensor fault or a fault with recent playback.
+
+On December 25 the PZ13 woke after 115.56 s in s2idle with the charger
+and keyboard attached. The protected graph reported ready 164 ms after
+kernel suspend exit. This measures driver readiness, not acoustic latency.
+The pre-sleep stream recorded 57,179 blocks from each sensor path and
+passed the pilot check. After wake the listener reported no startup hiss
+and heard both channel tones clearly. The stream stayed up for the full
+90 s observation, including clock synchronization, with no service restart.
+The largest sampled clock correction was about 2.5 ms.
+
+The next sleep on the same boot lasted about 2 h 13 min 46 s in s2idle.
+Both amplifiers were attached at resume. The protected graph was ready
+160 ms after kernel suspend exit. The listener reported seamless playback
+without hiss. The clock service detected a time jump and selected a source
+about 15 s after resume. Three minutes after resume the same playback
+stream was running with no service restart or reported feedback fault.
+The original 5 h 26 min interval and recovery from a real guard stop
+remain unverified on this build.
+
+The second sleep was on battery. The closest usable UPower discharge
+rates and times to empty imply 41.33 Wh about 14 s before suspend entry
+and 40.55 Wh about 10 s after exit. The interval averaged 0.35 W including
+transitions. Allowing for the awake samples gives an estimated 0.33 W
+during sleep, about 0.57% per hour at the reported 58.12 Wh full capacity.
+The APSS counter recorded 8,026.4 s for the last sleep, but AOSD, CXSD
+and DDR D4 all showed zero entries on this boot. An earlier battery
+test reached 92% D4 on a
+different build. These observations do not identify the cause.

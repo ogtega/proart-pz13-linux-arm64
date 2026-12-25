@@ -505,6 +505,20 @@ struct dsp_period {
 	uint32_t vi[320], cps[960];
 };
 
+static void pack_planes(const int16_t *vi, const uint32_t *cps, int frames,
+			uint32_t *v, uint32_t *c)
+{
+	for (int side = 0; side < 2; side++) {
+		for (int i = 0; i < frames; i++) {
+			const int16_t *pair = vi + 2 * (frames * side + i);
+			// Current occupies the high half in the DSP input.
+			v[2*i + side] = (uint32_t)(uint16_t)pair[0] << 16 | (uint16_t)pair[1];
+		}
+		for (int i = 0; i < 3 * frames; i++)
+			c[2*i + side] = cps[3 * frames * side + i];
+	}
+}
+
 static inline enum decision observe_for_replay(struct feedback *f, uint64_t now,
 		const int16_t *vi, size_t vi_bytes, uint64_t vi_time,
 		const uint32_t *cps, size_t cps_bytes, uint64_t cps_time,
@@ -517,16 +531,7 @@ static inline enum decision observe_for_replay(struct feedback *f, uint64_t now,
 		memset(out, 0, sizeof(*out));
 		return fail(f);
 	}
-	for (int side = 0; side < 2; side++) {
-		for (int i = 0; i < 160; i++) {
-			const int16_t *pair = vi + 320 * side + 2 * i;
-			// Current occupies the high half in the DSP input.
-			out->vi[2*i + side] = (uint32_t)(uint16_t)pair[0] << 16 |
-					      (uint16_t)pair[1];
-		}
-		for (int i = 0; i < 480; i++)
-			out->cps[2*i + side] = cps[480*side + i];
-	}
+	pack_planes(vi, cps, 160, out->vi, out->cps);
 	return WAIT;
 }
 
@@ -541,6 +546,29 @@ static bool short_format(const struct short_pair *p)
 {
 	return p->vi && p->vi_bytes == 320 && p->cps.words && p->cps.bytes == 960 &&
 	       !((uintptr_t)p->vi % _Alignof(int16_t)) && !((uintptr_t)p->cps.words % _Alignof(uint32_t));
+}
+
+struct dsp_short {
+	uint32_t vi[80], cps[240];
+};
+
+// Memory graph only. The caller owns alignment, freshness and continuity.
+static inline bool short_dsp_inputs(const struct short_pair *p, uint32_t top_cfg1,
+				    struct dsp_short *out)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+	if (!p || top_cfg1 || !short_format(p))
+		return false;
+	for (int i = 0; i < 160; i++)
+		if (p->vi[i] == INT16_MIN || p->vi[i] == INT16_MAX)
+			return false;
+	for (int i = 0; i < 240; i++)
+		if (!in_domain(p->cps.words[i]))
+			return false;
+	pack_planes(p->vi, p->cps.words, 40, out->vi, out->cps);
+	return true;
 }
 
 static void unpack_vi(int16_t *vi, const struct short_pair *p, int i)
