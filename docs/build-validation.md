@@ -329,8 +329,10 @@ output. No test sound played and no microphone was opened.
 | Open | Charger | 115.56 s | 0 s | 0% |
 | Open | Battery | 8,026.4 s | 0 s | 0% |
 | Closed | Battery | 106.735 s | 98.858 s | 92.62% |
+| Reopened | Battery | 109.489 s | 0 s | 0% |
 
-The difference between the [Linux BOOTTIME and MONOTONIC clocks](https://docs.kernel.org/core-api/timekeeping.html)
+With the stream closed, the difference between the
+[Linux BOOTTIME and MONOTONIC clocks](https://docs.kernel.org/core-api/timekeeping.html)
 increased by 106.735 s.
 The journal's wall interval less its monotonic interval agreed within
 1 ms. APSS counted one entry but its 71.6 ms record covered only the
@@ -345,9 +347,18 @@ suspend exit. Both clock counts returned to three. The ADSP recorded
 zero sleep over a further 633 s awake. The same EQ sink, volume, mute,
 amplifier settings and supervisor remained in place.
 
-Only one new lid cycle was recorded. The sensor paths were released
-137 s before lid close. A last-moment release still needs testing.
-The return to the open state was verified while awake. This strongly
-implicates the always-open hardware stream. It does not distinguish
-playback from either sensor path, establish acoustic latency or
-quantify battery savings.
+With the hardware stream reopened and media still paused, the next
+battery lid sleep lasted 109.489 s by both the clocks and the journal.
+ADSP, AOSD, CXSD, DDR and D4 counts and durations were unchanged.
+D0 accounted for the entire 290.369 s observation within 1 ms. APSS
+recorded 97.826 s. The 11.663 s difference remains unexplained. Neither
+the sleep duration nor the D4 result relies on the APSS duration.
+The driver logged the old sensor release 63 ms **after** kernel suspend
+exit and checked the protected graph at 165 ms. No service restart,
+guard fault or change to the EQ or amplifier settings was observed.
+
+These same-boot results strongly implicate keeping the hardware stream
+open. Playback and both sensor paths closed together, so this comparison
+cannot identify which path blocked deep sleep. In the one closed
+trial, release preceded lid close by 137 s. Automatic release just before
+suspend, acoustic latency and battery savings remain untested.
